@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Ivory wooden Banqi disc -->
+    <path
+        android:fillColor="#F5E4C3"
+        android:pathData="M54,20a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z" />
+    <!-- Outer crimson ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B91C1C"
+        android:strokeWidth="3.5"
+        android:pathData="M54,24a30,30 0 1,0 0,60a30,30 0 1,0 0,-60z" />
+    <!-- Inner decorative crimson ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B91C1C"
+        android:strokeWidth="1.5"
+        android:pathData="M54,29a25,25 0 1,0 0,50a25,25 0 1,0 0,-50z" />
+    <!-- Minimalist stylized "帥" / chess emblem strokes -->
+    <path
+        android:fillColor="#B91C1C"
+        android:pathData="M39,39h10v4h-6v6h6v13h-6v7h-4zM53,37h4v5h11v4h-11v5h9v13h-4v-9h-5v16h-4v-16h-5v9h-4v-13h9v-5h-7v-4h7z" />
+</vector>
