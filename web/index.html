@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta name="theme-color" content="#14100d" />
-    <title>暗棋 Banqi — 台灣標準規則・單機與 MQTT 連網對戰</title>
+    <title>台灣暗棋</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -16,9 +16,34 @@
     <div id="app">
       <div class="boot-screen">
         <div class="boot-spinner"></div>
-        <p>正在載入台灣標準暗棋規則引擎 (WASM)...</p>
+        <p>正在載入台灣暗棋...</p>
       </div>
     </div>
+    <script>
+      if (typeof globalThis === 'undefined') {
+        window.globalThis = window;
+        if (typeof Blob !== 'undefined') {
+          var OrigBlob = window.Blob;
+          var PatchedBlob = function (parts, options) {
+            var type = (options && options.type) || '';
+            if (!type || type.indexOf('javascript') !== -1) {
+              var shim =
+                'if(typeof globalThis==="undefined"){self.globalThis=self;}' +
+                'if(typeof queueMicrotask==="undefined"){self.queueMicrotask=function(f){Promise.resolve().then(f);};}\n';
+              parts = [shim].concat(parts || []);
+            }
+            return new OrigBlob(parts, options);
+          };
+          PatchedBlob.prototype = OrigBlob.prototype;
+          window.Blob = PatchedBlob;
+        }
+      }
+      if (typeof queueMicrotask === 'undefined') {
+        window.queueMicrotask = function (cb) {
+          Promise.resolve().then(cb);
+        };
+      }
+    </script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

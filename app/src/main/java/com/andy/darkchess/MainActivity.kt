@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -22,6 +23,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
@@ -187,6 +189,33 @@ class MainActivity : ComponentActivity() {
                     putExtra(Intent.EXTRA_TEXT, text)
                 }
                 activity.startActivity(Intent.createChooser(sendIntent, title))
+            }
+        }
+
+        @JavascriptInterface
+        fun setOrientation(mode: String) {
+            activity.runOnUiThread {
+                activity.requestedOrientation = when (mode) {
+                    "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setFullscreen(enabled: Boolean) {
+            activity.runOnUiThread {
+                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                if (enabled) {
+                    WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    WindowCompat.setDecorFitsSystemWindows(activity.window, true)
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         }
     }

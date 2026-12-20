@@ -14,19 +14,42 @@ import {
   type MoveRecord,
   type Seat,
 } from '../engine/types';
+import { LobbyDirectory } from '../net/lobbyDirectory';
 import { MqttJsBus } from '../net/mqttBus';
 import { MqttSession, type RoomPhase } from '../net/mqttSession';
 import {
   generateRandomHex,
   type BusConnectionStatus,
   type MqttBrokerConfig,
+  type OpenRoomInfo,
 } from '../net/protocol';
 
 export type GameMode = 'lobby' | 'ai' | 'local' | 'online';
 
+const ACTIVE_MATCH_KEY = 'ag_banqi_active_match_v1';
+const HEARTBEAT_SILENCE_MS = 10_000;
+const DISCONNECT_TIMEOUT_SEC = 30;
+const RESUME_MAX_AGE_MS = 90_000;
+
+export interface SavedMatchRecord {
+  role: 'host' | 'guest';
+  roomId: string;
+  matchId: string;
+  gameSeed: string;
+  hostSeat: Seat;
+  mySeat: Seat;
+  nickname: string;
+  hostName: string;
+  guestName: string;
+  brokerId: string;
+  actions: number[];
+  updatedAtMs: number;
+}
+
 export interface OnlineUiState {
   role: 'host' | 'guest';
   roomId: string;
+  isPrivate: boolean;
   phase: RoomPhase;
   phaseDetail: string;
   connectionStatus: BusConnectionStatus;
@@ -35,6 +58,8 @@ export interface OnlineUiState {
   myName: string;
   opponentName: string;
   opponentOnline: boolean;
+  opponentState: 'online' | 'away' | 'offline';
+  disconnectRemainingSec: number | null;
   incomingDrawOffer: boolean;
   outgoingDrawOffer: boolean;
 }
@@ -53,6 +78,9 @@ export interface ControllerViewState {
   soundMuted: boolean;
   toast: string | null;
   online: OnlineUiState | null;
+  openRooms: OpenRoomInfo[];
+  lobbyStatus: BusConnectionStatus;
+  resumableMatch: SavedMatchRecord | null;
 }
 
 type Listener = (state: ControllerViewState) => void;
@@ -75,6 +103,13 @@ export class GameController {
 
   private session: MqttSession | null = null;
   private onlineState: OnlineUiState | null = null;
+  private activeMatchMeta: Omit<SavedMatchRecord, 'actions' | 'updatedAtMs'> | null = null;
+  private lobbyDir: LobbyDirectory | null = null;
+  private openRooms: OpenRoomInfo[] = [];
+  private lobbyStatus: BusConnectionStatus = 'disconnected';
+  private lastOpponentBeatMs = 0;
+  private disconnectDeadlineMs: number | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
   private listeners = new Set<Listener>();
 
@@ -82,6 +117,14 @@ export class GameController {
     this.engine = new BanqiEngineAdapter(wasmMod, generateRandomHex(8));
     this.aiClient = new AiClient(this.engine);
     this.sound = new SoundEffects();
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (this.mode === 'online' && this.session) {
+          this.session.setAppVisibility(document.hidden);
+        }
+      });
+    }
   }
 
   subscribe(listener: Listener): () => void {
@@ -114,7 +157,160 @@ export class GameController {
       soundMuted: this.sound.isMuted(),
       toast: this.toast,
       online: this.onlineState ? { ...this.onlineState } : null,
+      openRooms: [...this.openRooms],
+      lobbyStatus: this.lobbyStatus,
+      resumableMatch: this.mode === 'lobby' ? this.loadSavedMatch() : null,
     };
+  }
+
+  discardSavedMatch(): void {
+    const saved = this.loadSavedMatch();
+    this.clearSavedMatch();
+    this.emit();
+
+    // Immediately notify the opponent that we forfeited/abandoned so they don't wait 30s
+    if (saved) {
+      void this.notifyAbandonedMatch(saved);
+    }
+  }
+
+  private async notifyAbandonedMatch(saved: SavedMatchRecord): Promise<void> {
+    const bus = new MqttJsBus();
+    const clientId = `agb_drop_${generateRandomHex(4)}`;
+    const topic = `ag-banqi/v1/rooms/${saved.roomId}/control`;
+    try {
+      await bus.connect({
+        clientId,
+        preferredBrokerId: saved.brokerId,
+        onMessage: () => {},
+        onStatusChange: () => {},
+      });
+      await bus.publish(
+        topic,
+        JSON.stringify({
+          type: 'RESIGN',
+          senderId: clientId,
+          matchId: saved.matchId,
+        }),
+        { qos: 1 }
+      );
+      await new Promise((r) => setTimeout(r, 200));
+    } catch {
+      // ignore if offline; opponent's timeout fallback still handles it
+    } finally {
+      await bus.disconnect();
+    }
+  }
+
+  async resumeSavedMatch(): Promise<void> {
+    const saved = this.loadSavedMatch();
+    if (!saved) {
+      this.showToast('找不到可恢復的對局（可能已逾時結束）');
+      this.emit();
+      return;
+    }
+
+    this.cancelAi();
+    await this.stopLobbyDirectory();
+    await this.cleanupOnline(false);
+
+    this.mode = 'online';
+    this.selectedSquare = null;
+    this.hintAction = null;
+    this.engine.replayFromActions(saved.gameSeed, saved.actions);
+
+    this.activeMatchMeta = {
+      role: saved.role,
+      roomId: saved.roomId,
+      matchId: saved.matchId,
+      gameSeed: saved.gameSeed,
+      hostSeat: saved.hostSeat,
+      mySeat: saved.mySeat,
+      nickname: saved.nickname,
+      hostName: saved.hostName,
+      guestName: saved.guestName,
+      brokerId: saved.brokerId,
+    };
+
+    const opponentName = saved.role === 'host' ? saved.guestName : saved.hostName;
+    this.onlineState = {
+      role: saved.role,
+      roomId: saved.roomId,
+      isPrivate: true,
+      phase: 'connecting',
+      phaseDetail: '正在回到原對局...',
+      connectionStatus: 'connecting',
+      brokerName: '',
+      mySeat: saved.mySeat,
+      myName: saved.nickname,
+      opponentName,
+      opponentOnline: true,
+      opponentState: 'online',
+      disconnectRemainingSec: null,
+      incomingDrawOffer: false,
+      outgoingDrawOffer: false,
+    };
+    this.emit();
+
+    const session = this.buildSession(saved.nickname);
+    this.session = session;
+    try {
+      const { broker } = await session.resumeRoom({
+        role: saved.role,
+        roomId: saved.roomId,
+        matchId: saved.matchId,
+        gameSeed: saved.gameSeed,
+        hostSeat: saved.hostSeat,
+        nickname: saved.nickname,
+        hostName: saved.hostName,
+        guestName: saved.guestName,
+        preferredBrokerId: saved.brokerId,
+        lastPly: saved.actions.length,
+      });
+      if (this.onlineState) {
+        this.onlineState.brokerName = broker.name;
+      }
+      this.startWatchdog();
+      this.showToast(`已回到房號 ${saved.roomId}，正在同步最新盤面...`);
+      this.emit();
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : '無法回到原對局');
+      this.emit();
+    }
+  }
+
+  startLobbyDirectory(): void {
+    if (this.lobbyDir) {
+      void this.lobbyDir.refresh();
+      return;
+    }
+    const dir = new LobbyDirectory(new MqttJsBus(), {
+      onUpdate: (rooms, status) => {
+        this.openRooms = rooms;
+        this.lobbyStatus = status;
+        this.emit();
+      },
+    });
+    this.lobbyDir = dir;
+    void dir.start();
+  }
+
+  refreshLobbyDirectory(): void {
+    if (!this.lobbyDir) {
+      this.startLobbyDirectory();
+      return;
+    }
+    void this.lobbyDir.refresh();
+  }
+
+  async stopLobbyDirectory(): Promise<void> {
+    const dir = this.lobbyDir;
+    this.lobbyDir = null;
+    this.openRooms = [];
+    this.lobbyStatus = 'disconnected';
+    if (dir) {
+      await dir.stop();
+    }
   }
 
   toggleMute(): void {
@@ -127,13 +323,18 @@ export class GameController {
     this.emit();
   }
 
-  async returnToLobby(): Promise<void> {
+  async returnToLobby(preserveForResume = false): Promise<void> {
     this.cancelAi();
+    this.stopWatchdog();
+    if (!preserveForResume) {
+      this.clearSavedMatch();
+    }
     if (this.session) {
       await this.session.leave();
       this.session = null;
     }
     this.onlineState = null;
+    this.activeMatchMeta = null;
     this.selectedSquare = null;
     this.hintAction = null;
     this.mode = 'lobby';
@@ -167,8 +368,13 @@ export class GameController {
     this.maybeTriggerAiTurn();
   }
 
-  async createOnlineRoom(nickname: string, preferredBrokerId?: string): Promise<string> {
+  async createOnlineRoom(
+    nickname: string,
+    preferredBrokerId?: string,
+    isPrivate = false
+  ): Promise<string> {
     this.cancelAi();
+    await this.stopLobbyDirectory();
     await this.cleanupOnline();
     this.mode = 'online';
     this.selectedSquare = null;
@@ -178,14 +384,17 @@ export class GameController {
     this.onlineState = {
       role: 'host',
       roomId: '',
+      isPrivate,
       phase: 'connecting',
-      phaseDetail: '正在連線公開 MQTT 伺服器...',
+      phaseDetail: '正在連線至對戰大廳...',
       connectionStatus: 'connecting',
       brokerName: '',
       mySeat: 0,
       myName,
       opponentName: '等待對手加入...',
       opponentOnline: false,
+      opponentState: 'offline',
+      disconnectRemainingSec: null,
       incomingDrawOffer: false,
       outgoingDrawOffer: false,
     };
@@ -197,6 +406,7 @@ export class GameController {
       const { roomId, broker } = await session.createRoom({
         nickname: myName,
         preferredBrokerId,
+        isPrivate,
       });
       if (this.onlineState) {
         this.onlineState.roomId = roomId;
@@ -214,9 +424,11 @@ export class GameController {
   async joinOnlineRoom(
     roomId: string,
     nickname: string,
-    preferredBrokerId?: string
+    preferredBrokerId?: string,
+    isPrivate = false
   ): Promise<void> {
     this.cancelAi();
+    await this.stopLobbyDirectory();
     await this.cleanupOnline();
     this.mode = 'online';
     this.selectedSquare = null;
@@ -227,14 +439,17 @@ export class GameController {
     this.onlineState = {
       role: 'guest',
       roomId: cleanRoom,
+      isPrivate,
       phase: 'connecting',
-      phaseDetail: '正在連線公開 MQTT 伺服器...',
+      phaseDetail: '正在連線至對戰大廳...',
       connectionStatus: 'connecting',
       brokerName: '',
       mySeat: 1,
       myName,
       opponentName: '連線房主中...',
       opponentOnline: false,
+      opponentState: 'offline',
+      disconnectRemainingSec: null,
       incomingDrawOffer: false,
       outgoingDrawOffer: false,
     };
@@ -442,6 +657,11 @@ export class GameController {
       if (this.onlineState) {
         this.onlineState.incomingDrawOffer = false;
       }
+      this.persistSavedMatch();
+      if (snapshot.status !== 'ongoing') {
+        this.clearSavedMatch();
+        this.stopWatchdog();
+      }
       void this.session.sendMove(record.ply, action, snapshot.stateHash);
     }
 
@@ -519,14 +739,50 @@ export class GameController {
         if (error) this.onlineState.phaseDetail = error;
         this.emit();
       },
-      onOpponentPresence: (online, opponentName) => {
+      onOpponentPresence: (online, opponentName, presenceState) => {
         if (!this.onlineState) return;
-        this.onlineState.opponentOnline = online;
+        const effective = presenceState ?? (online ? 'online' : 'offline');
+        const prev = this.onlineState.opponentState;
+        const nameChanged = this.onlineState.opponentName !== opponentName;
+        this.onlineState.opponentOnline = effective === 'online';
+        this.onlineState.opponentState = effective;
         this.onlineState.opponentName = opponentName;
-        if (this.onlineState.phase === 'playing') {
-          this.showToast(online ? `${opponentName} 已連線` : `${opponentName} 似乎斷線了，等待重連中...`);
+
+        let changed = prev !== effective || nameChanged;
+
+        if (this.onlineState.phase === 'playing' && this.engine.getSnapshot().status === 'ongoing') {
+          if (effective === 'online') {
+            this.lastOpponentBeatMs = Date.now();
+            if (this.disconnectDeadlineMs !== null) {
+              this.disconnectDeadlineMs = null;
+              this.onlineState.disconnectRemainingSec = null;
+              this.showToast(`${opponentName} 已回到對局！`);
+              changed = true;
+            }
+          } else if (prev !== effective && this.disconnectDeadlineMs === null) {
+            this.beginDisconnectCountdown(
+              effective === 'away'
+                ? `${opponentName} 暫時離開畫面，${DISCONNECT_TIMEOUT_SEC} 秒未返回將判勝`
+                : `${opponentName} 連線中斷，${DISCONNECT_TIMEOUT_SEC} 秒未重連將判勝`
+            );
+            changed = true;
+          }
         }
-        this.emit();
+        // Skip unnecessary full re-render on steady-state 4-second online heartbeats
+        if (changed) {
+          this.emit();
+        }
+      },
+      onOpponentHeartbeat: (ts) => {
+        this.lastOpponentBeatMs = Math.max(this.lastOpponentBeatMs, ts, Date.now());
+        if (this.onlineState && this.disconnectDeadlineMs !== null) {
+          this.disconnectDeadlineMs = null;
+          this.onlineState.opponentOnline = true;
+          this.onlineState.opponentState = 'online';
+          this.onlineState.disconnectRemainingSec = null;
+          this.showToast(`${this.onlineState.opponentName} 已重新連線！`);
+          this.emit();
+        }
       },
       onMatchStart: (payload) => {
         this.engine.reset(payload.gameSeed);
@@ -537,8 +793,25 @@ export class GameController {
           this.onlineState.myName = myName;
           this.onlineState.opponentName =
             this.onlineState.role === 'host' ? payload.guestName : payload.hostName;
+          this.onlineState.opponentOnline = true;
+          this.onlineState.opponentState = 'online';
+          this.onlineState.disconnectRemainingSec = null;
           this.onlineState.incomingDrawOffer = false;
           this.onlineState.outgoingDrawOffer = false;
+          this.activeMatchMeta = {
+            role: this.onlineState.role,
+            roomId: this.onlineState.roomId,
+            matchId: payload.matchId,
+            gameSeed: payload.gameSeed,
+            hostSeat: payload.hostSeat,
+            mySeat: payload.mySeat,
+            nickname: myName,
+            hostName: payload.hostName,
+            guestName: payload.guestName,
+            brokerId: this.session?.getActiveBroker()?.id ?? 'line1',
+          };
+          this.persistSavedMatch();
+          this.startWatchdog();
         }
         this.showToast(
           payload.mySeat === 0 ? '對局開始！您執先手，請翻第一顆棋' : '對局開始！對手執先手，請稍候'
@@ -546,10 +819,16 @@ export class GameController {
         this.emit();
       },
       onRemoteMove: (msg) => {
+        this.lastOpponentBeatMs = Date.now();
+        if (this.disconnectDeadlineMs !== null && this.onlineState) {
+          this.disconnectDeadlineMs = null;
+          this.onlineState.disconnectRemainingSec = null;
+          this.onlineState.opponentOnline = true;
+          this.onlineState.opponentState = 'online';
+        }
         const snap = this.engine.getSnapshot();
         if (snap.status !== 'ongoing') return;
         if (msg.ply !== snap.ply) {
-          // Out-of-order or missed ply -> request full replay sync
           void this.session?.requestSync(snap.ply);
           return;
         }
@@ -560,6 +839,11 @@ export class GameController {
         }
         const { snapshot, record } = this.engine.applyAction(msg.action);
         this.playSoundForRecord(record, snapshot);
+        this.persistSavedMatch();
+        if (snapshot.status !== 'ongoing') {
+          this.clearSavedMatch();
+          this.stopWatchdog();
+        }
         if (snapshot.stateHash !== msg.stateHash) {
           this.showToast('盤面校驗碼不一致，自動同步中...');
           void this.session?.requestSync(snapshot.ply);
@@ -568,10 +852,12 @@ export class GameController {
       },
       onRemoteResign: () => {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
-        this.engine.forceEnd('win', this.onlineState.mySeat, 'resign');
         this.sound.playWin();
-        this.showToast('對手已認輸，恭喜獲勝！');
-        this.emit();
+        const oppName = this.onlineState.opponentName;
+        void this.returnToLobby(false).then(() => {
+          this.showToast(`對手「${oppName}」已放棄對局，您獲勝！`);
+          this.emit();
+        });
       },
       onRemoteDrawOffer: () => {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
@@ -581,6 +867,8 @@ export class GameController {
       },
       onRemoteDrawAccept: () => {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
+        this.clearSavedMatch();
+        this.stopWatchdog();
         this.onlineState.outgoingDrawOffer = false;
         this.engine.forceEnd('draw', null, 'agreement');
         this.showToast('對手同意和局！');
@@ -598,9 +886,13 @@ export class GameController {
       onSyncReceived: (payload) => {
         this.engine.replayFromActions(payload.gameSeed, payload.actions ?? []);
         this.selectedSquare = null;
+        this.lastOpponentBeatMs = Date.now();
+        this.disconnectDeadlineMs = null;
         if (this.onlineState) {
           this.onlineState.mySeat = payload.mySeat;
+          this.onlineState.disconnectRemainingSec = null;
         }
+        this.persistSavedMatch();
         this.showToast('盤面已與對手完成同步');
         this.emit();
       },
@@ -611,12 +903,112 @@ export class GameController {
     });
   }
 
-  private async cleanupOnline(): Promise<void> {
+  private startWatchdog(): void {
+    this.stopWatchdog();
+    this.lastOpponentBeatMs = Date.now();
+    this.disconnectDeadlineMs = null;
+    this.watchdogTimer = setInterval(() => {
+      if (this.mode !== 'online' || !this.onlineState || this.onlineState.phase !== 'playing') {
+        return;
+      }
+      if (this.engine.getSnapshot().status !== 'ongoing') {
+        this.stopWatchdog();
+        return;
+      }
+
+      const now = Date.now();
+      if (this.disconnectDeadlineMs === null) {
+        if (now - this.lastOpponentBeatMs >= HEARTBEAT_SILENCE_MS) {
+          this.onlineState.opponentOnline = false;
+          this.onlineState.opponentState = 'offline';
+          this.beginDisconnectCountdown(
+            `${this.onlineState.opponentName} 無回應，${DISCONNECT_TIMEOUT_SEC} 秒未返回將判勝`
+          );
+          this.emit();
+        }
+      } else {
+        const remaining = Math.max(0, Math.ceil((this.disconnectDeadlineMs - now) / 1000));
+        this.onlineState.disconnectRemainingSec = remaining;
+        if (remaining <= 0) {
+          const winner = this.onlineState.mySeat;
+          this.stopWatchdog();
+          this.clearSavedMatch();
+          this.engine.forceEnd('win', winner, 'disconnect');
+          this.sound.playWin();
+          this.showToast('對手離線逾時，恭喜您獲勝！');
+        }
+        this.emit();
+      }
+    }, 1000);
+  }
+
+  private beginDisconnectCountdown(toastMsg: string): void {
+    this.disconnectDeadlineMs = Date.now() + DISCONNECT_TIMEOUT_SEC * 1000;
+    if (this.onlineState) {
+      this.onlineState.disconnectRemainingSec = DISCONNECT_TIMEOUT_SEC;
+    }
+    this.showToast(toastMsg);
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    this.disconnectDeadlineMs = null;
+  }
+
+  private persistSavedMatch(): void {
+    if (!this.activeMatchMeta || typeof localStorage === 'undefined') return;
+    const record: SavedMatchRecord = {
+      ...this.activeMatchMeta,
+      actions: this.engine.getActionHistory(),
+      updatedAtMs: Date.now(),
+    };
+    try {
+      localStorage.setItem(ACTIVE_MATCH_KEY, JSON.stringify(record));
+    } catch {
+      // ignore storage quota failures
+    }
+  }
+
+  private loadSavedMatch(): SavedMatchRecord | null {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem(ACTIVE_MATCH_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as SavedMatchRecord;
+      if (!parsed || !parsed.roomId || !parsed.matchId || !parsed.gameSeed) return null;
+      if (Date.now() - (parsed.updatedAtMs || 0) > RESUME_MAX_AGE_MS) {
+        this.clearSavedMatch();
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private clearSavedMatch(): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.removeItem(ACTIVE_MATCH_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  private async cleanupOnline(clearSaved = true): Promise<void> {
+    this.stopWatchdog();
+    if (clearSaved) {
+      this.clearSavedMatch();
+    }
     if (this.session) {
       await this.session.leave();
       this.session = null;
     }
     this.onlineState = null;
+    this.activeMatchMeta = null;
   }
 
   private playSoundForRecord(record: MoveRecord, snapshot: GameSnapshot): void {

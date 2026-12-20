@@ -6,9 +6,9 @@ export default defineConfig({
     exclude: ['banqi'],
   },
   worker: {
-    format: 'es',
+    format: 'iife',
   },
   build: {
-    target: 'es2022',
+    target: 'chrome69',
   },
 });

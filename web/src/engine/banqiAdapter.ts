@@ -231,61 +231,112 @@ export class BanqiEngineAdapter {
 
     const turnSeed = deriveTurnSeed(this.gameSeed, prevPly);
 
-    const game = this.mod.BanqiGameWasm.fromState(prevState);
-    let stepResult: ReturnType<typeof game.applyStep> | null = null;
-    try {
-      stepResult = game.applyStep(action, turnSeed);
-      const nextState = new Int16Array(stepResult.state);
-      const revealedPieceId = isFlip ? nextState[from] : undefined;
+    let nextState: Int16Array;
+    let revealedPieceId: number | undefined;
+    let isDone = false;
+    let isDraw = false;
+    let winner = -1;
 
-      this.stateStack.push(prevState);
-      this.rawState = nextState;
-
-      if (stepResult.done) {
-        if (stepResult.draw) {
-          this.status = 'draw';
-          this.winnerSeat = null;
-          this.endReason = 'no_progress';
-        } else {
-          this.status = 'win';
-          this.winnerSeat = (stepResult.winner === 1 ? 1 : 0) as Seat;
-          this.endReason = 'no_moves';
+    if (isFlip) {
+      // Deterministic uniform draw from unflippedPool ensures 100% identical flip reveals
+      // across both WASM devices and legacy WebView JS fallback devices over MQTT.
+      nextState = new Int16Array(prevState);
+      let totalUnflipped = 0;
+      for (let i = 0; i < 14; i++) totalUnflipped += nextState[36 + i];
+      let pick = totalUnflipped > 0 ? Number(turnSeed % BigInt(totalUnflipped)) : 0;
+      let chosen = 1;
+      for (let i = 0; i < 14; i++) {
+        const count = nextState[36 + i];
+        if (pick < count) {
+          chosen = i + 1;
+          break;
         }
-      } else {
-        this.status = 'ongoing';
-        this.winnerSeat = null;
-        this.endReason = '';
+        pick -= count;
       }
+      revealedPieceId = chosen;
+      nextState[from] = chosen;
+      nextState[36 + (chosen - 1)] -= 1;
+      if (nextState[64] === -1) {
+        const c = chosen <= 7 ? 1 : 0;
+        nextState[64 + prevSeat] = c;
+        nextState[64 + (1 - prevSeat)] = 1 - c;
+      }
+      nextState[32] = 1 - prevSeat;
+      nextState[33] = prevState[33] + 1;
+      nextState[34] = prevPly + 1;
 
-      const notation = this.buildNotation({
-        from,
-        to,
-        isFlip,
-        revealedPieceId,
-        movedPieceId,
-        capturedPieceId,
-      });
-
-      const record: MoveRecord = {
-        ply: prevPly,
-        seat: prevSeat,
-        action,
-        from,
-        to,
-        isFlip,
-        revealedPieceId,
-        movedPieceId,
-        capturedPieceId,
-        notation,
-        stateHash: computeStateHash(nextState),
-      };
-      this.history.push(record);
-
-      return { snapshot: this.getSnapshot(), record };
-    } finally {
-      stepResult?.free();
-      game.free();
+      const checkGame = this.mod.BanqiGameWasm.fromState(nextState);
+      try {
+        const nextLegalLen = checkGame.legalActions().length;
+        if (nextLegalLen === 0) {
+          isDone = true;
+          winner = prevSeat;
+        } else if (nextState[33] >= this.noCaptureLimit) {
+          isDone = true;
+          isDraw = true;
+        }
+      } finally {
+        checkGame.free();
+      }
+    } else {
+      const game = this.mod.BanqiGameWasm.fromState(prevState);
+      let stepResult: ReturnType<typeof game.applyStep> | null = null;
+      try {
+        stepResult = game.applyStep(action, turnSeed);
+        nextState = new Int16Array(stepResult.state);
+        isDone = stepResult.done;
+        isDraw = stepResult.draw;
+        winner = stepResult.winner;
+      } finally {
+        stepResult?.free();
+        game.free();
+      }
     }
+
+    this.stateStack.push(prevState);
+    this.rawState = nextState;
+
+    if (isDone) {
+      if (isDraw) {
+        this.status = 'draw';
+        this.winnerSeat = null;
+        this.endReason = 'no_progress';
+      } else {
+        this.status = 'win';
+        this.winnerSeat = (winner === 1 ? 1 : 0) as Seat;
+        this.endReason = 'no_moves';
+      }
+    } else {
+      this.status = 'ongoing';
+      this.winnerSeat = null;
+      this.endReason = '';
+    }
+
+    const notation = this.buildNotation({
+      from,
+      to,
+      isFlip,
+      revealedPieceId,
+      movedPieceId,
+      capturedPieceId,
+    });
+
+    const record: MoveRecord = {
+      ply: prevPly,
+      seat: prevSeat,
+      action,
+      from,
+      to,
+      isFlip,
+      revealedPieceId,
+      movedPieceId,
+      capturedPieceId,
+      notation,
+      stateHash: computeStateHash(nextState),
+    };
+    this.history.push(record);
+
+    return { snapshot: this.getSnapshot(), record };
   }
 
   /**
@@ -337,9 +388,9 @@ export class BanqiEngineAdapter {
       AiDifficulty,
       { depth: number; evalMode: 'static' | 'dynamic'; temperature: number; timeLimitMs: bigint }
     > = {
-      easy: { depth: 1, evalMode: 'static', temperature: 3.5, timeLimitMs: 300n },
-      medium: { depth: 2, evalMode: 'dynamic', temperature: 0.45, timeLimitMs: 1200n },
-      hard: { depth: 3, evalMode: 'dynamic', temperature: 0.05, timeLimitMs: 2500n },
+      easy: { depth: 1, evalMode: 'static', temperature: 3.0, timeLimitMs: 400n },
+      medium: { depth: 3, evalMode: 'dynamic', temperature: 0.12, timeLimitMs: 2200n },
+      hard: { depth: 3, evalMode: 'dynamic', temperature: 0.03, timeLimitMs: 3200n },
     };
 
     const { depth, evalMode, temperature, timeLimitMs } = config[difficulty];

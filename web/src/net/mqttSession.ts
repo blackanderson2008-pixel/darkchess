@@ -1,11 +1,14 @@
 import type { Seat } from '../engine/types';
 import {
+  LOBBY_TOPICS,
   generateRandomHex,
   generateRoomId,
   roomTopics,
   sha256Hex,
   type BusConnectionStatus,
   type ControlMessage,
+  type LobbyDiscoverMessage,
+  type LobbyRoomStatusMessage,
   type MessageBus,
   type MoveMessage,
   type MqttBrokerConfig,
@@ -36,7 +39,8 @@ export interface MatchStartPayload {
 export interface MqttSessionCallbacks {
   onPhaseChange?: (phase: RoomPhase, detail?: string) => void;
   onConnectionChange?: (status: BusConnectionStatus, broker?: MqttBrokerConfig, error?: string) => void;
-  onOpponentPresence?: (online: boolean, opponentName: string) => void;
+  onOpponentPresence?: (online: boolean, opponentName: string, state?: 'online' | 'away' | 'offline') => void;
+  onOpponentHeartbeat?: (ts: number) => void;
   onMatchStart?: (payload: MatchStartPayload) => void;
   onRemoteMove?: (msg: MoveMessage) => void;
   onRemoteResign?: () => void;
@@ -62,6 +66,7 @@ export class MqttSession {
 
   private role: SessionRole = 'host';
   private roomId = '';
+  private isPrivateRoom = false;
   private nickname = '玩家';
   private opponentId = '';
   private opponentName = '對手';
@@ -79,6 +84,9 @@ export class MqttSession {
   private guestName = '';
 
   private joinRetryTimer: ReturnType<typeof setInterval> | null = null;
+  private lobbyAnnounceTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private isAway = false;
   private activeBroker: MqttBrokerConfig | null = null;
 
   constructor(bus: MessageBus, callbacks: MqttSessionCallbacks, clientId?: string) {
@@ -119,10 +127,16 @@ export class MqttSession {
     nickname: string;
     preferredBrokerId?: string;
     roomId?: string;
+    isPrivate?: boolean;
   }): Promise<{ roomId: string; broker: MqttBrokerConfig }> {
     const roomId = (opts.roomId ?? generateRoomId()).toUpperCase();
+    this.isPrivateRoom = Boolean(opts.isPrivate);
     await this.enterRoom('host', roomId, opts.nickname, opts.preferredBrokerId);
     return { roomId, broker: this.activeBroker! };
+  }
+
+  getIsPrivate(): boolean {
+    return this.isPrivateRoom;
   }
 
   async joinRoom(opts: {
@@ -134,6 +148,87 @@ export class MqttSession {
     if (!roomId) throw new Error('請輸入有效房號');
     await this.enterRoom('guest', roomId, opts.nickname, opts.preferredBrokerId);
     return { roomId, broker: this.activeBroker! };
+  }
+
+  /**
+   * Rejoin an in-progress match after accidentally leaving the screen or restarting the app.
+   * Restores the exact roomId/matchId/gameSeed and triggers a sync request for missed moves.
+   */
+  async resumeRoom(opts: {
+    role: SessionRole;
+    roomId: string;
+    matchId: string;
+    gameSeed: string;
+    hostSeat: Seat;
+    nickname: string;
+    hostName: string;
+    guestName: string;
+    preferredBrokerId?: string;
+    lastPly: number;
+  }): Promise<{ roomId: string; broker: MqttBrokerConfig }> {
+    await this.leave();
+    this.role = opts.role;
+    this.roomId = opts.roomId.trim().toUpperCase();
+    this.matchId = opts.matchId;
+    this.gameSeed = opts.gameSeed;
+    this.hostSeat = opts.hostSeat;
+    this.nickname = opts.nickname.trim() || (opts.role === 'host' ? '房主' : '訪客');
+    this.hostName = opts.hostName;
+    this.guestName = opts.guestName;
+    this.opponentName = opts.role === 'host' ? opts.guestName : opts.hostName;
+    this.opponentId = '';
+    this.opponentOnline = true;
+    this.isAway = false;
+    this.setPhase('connecting', '正在回到原對局...');
+
+    const topics = roomTopics(this.roomId, this.clientId);
+    const willPayload: PresenceMessage = {
+      clientId: this.clientId,
+      nickname: this.nickname,
+      online: false,
+      state: 'offline',
+      matchId: this.matchId,
+      ts: Date.now(),
+    };
+
+    try {
+      const broker = await this.bus.connect({
+        clientId: this.clientId,
+        preferredBrokerId: opts.preferredBrokerId,
+        will: {
+          topic: topics.presence,
+          payload: JSON.stringify(willPayload),
+          qos: 1,
+          retain: true,
+        },
+        onMessage: (topic, payload) => {
+          void this.handleIncoming(topic, payload);
+        },
+        onStatusChange: (status, b, err) => {
+          if (b) this.activeBroker = b;
+          this.callbacks.onConnectionChange?.(status, b, err);
+          if (status === 'connected' && this.phase === 'playing' && this.matchId) {
+            void this.publishPresence(true, this.isAway ? 'away' : 'online');
+          }
+        },
+      });
+      this.activeBroker = broker;
+      await this.bus.subscribe(topics.wildcard);
+      this.setPhase('playing', '已回到對局');
+      await this.publishPresence(true, 'online');
+      this.startHeartbeat();
+      await this.requestSync(opts.lastPly);
+      return { roomId: this.roomId, broker };
+    } catch (err) {
+      this.setPhase('error', err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }
+
+  setAppVisibility(away: boolean): void {
+    this.isAway = away;
+    if (!this.roomId || this.phase !== 'playing') return;
+    void this.publishPresence(!away, away ? 'away' : 'online');
   }
 
   async sendMove(ply: number, action: number, stateHash: string): Promise<void> {
@@ -222,12 +317,16 @@ export class MqttSession {
 
   async leave(): Promise<void> {
     this.stopJoinRetry();
+    this.stopHeartbeat();
+    await this.stopLobbyAnnounce(true);
     if (this.roomId) {
       const topics = roomTopics(this.roomId, this.clientId);
       const offlinePayload: PresenceMessage = {
         clientId: this.clientId,
         nickname: this.nickname,
         online: false,
+        state: 'offline',
+        matchId: this.matchId || undefined,
         ts: Date.now(),
       };
       try {
@@ -244,6 +343,7 @@ export class MqttSession {
     this.matchId = '';
     this.opponentId = '';
     this.opponentOnline = false;
+    this.isAway = false;
     this.activeBroker = null;
     this.setPhase('idle');
   }
@@ -261,7 +361,7 @@ export class MqttSession {
     this.hostSeat = 0;
     this.opponentId = '';
     this.opponentOnline = false;
-    this.setPhase('connecting', '正在連線公開 MQTT 伺服器...');
+    this.setPhase('connecting', '正在連線至對戰大廳...');
 
     const topics = roomTopics(roomId, this.clientId);
     const willPayload: PresenceMessage = {
@@ -290,6 +390,12 @@ export class MqttSession {
           if (status === 'connected' && this.phase === 'playing' && this.matchId) {
             // Re-announce online presence after reconnect
             void this.publishPresence(true);
+          } else if (
+            status === 'connected' &&
+            this.role === 'host' &&
+            this.phase === 'waiting_opponent'
+          ) {
+            void this.publishLobbyStatus(true);
           }
         },
       });
@@ -299,10 +405,16 @@ export class MqttSession {
 
       if (role === 'host') {
         this.hostName = this.nickname;
-        this.setPhase('waiting_opponent', `等待對手加入房號 ${roomId}`);
+        if (this.isPrivateRoom) {
+          this.setPhase('waiting_opponent', `私人房已建立（房號 ${roomId}），等待好友加入`);
+        } else {
+          await this.bus.subscribe(LOBBY_TOPICS.discover);
+          this.setPhase('waiting_opponent', '公開房等待對手參戰中...');
+          await this.startLobbyAnnounce();
+        }
       } else {
         this.guestName = this.nickname;
-        this.setPhase('handshaking', `正在向房號 ${roomId} 請求握手...`);
+        this.setPhase('handshaking', `正在進入房間 ${roomId}...`);
         await this.sendJoin();
         this.startJoinRetry();
       }
@@ -312,16 +424,37 @@ export class MqttSession {
     }
   }
 
-  private async publishPresence(online: boolean): Promise<void> {
+  private async publishPresence(
+    online: boolean,
+    state: 'online' | 'away' | 'offline' = online ? 'online' : 'offline'
+  ): Promise<void> {
     if (!this.roomId) return;
     const topics = roomTopics(this.roomId, this.clientId);
     const msg: PresenceMessage = {
       clientId: this.clientId,
       nickname: this.nickname,
       online,
+      state,
+      matchId: this.matchId || undefined,
       ts: Date.now(),
     };
     await this.bus.publish(topics.presence, JSON.stringify(msg), { qos: 1, retain: true });
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.roomId && this.phase === 'playing') {
+        void this.publishPresence(!this.isAway, this.isAway ? 'away' : 'online');
+      }
+    }, 4000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 
   private async publishControl(msg: ControlMessage): Promise<void> {
@@ -356,13 +489,54 @@ export class MqttSession {
     }
   }
 
+  private async startLobbyAnnounce(): Promise<void> {
+    if (this.isPrivateRoom) return;
+    await this.stopLobbyAnnounce(false);
+    await this.publishLobbyStatus(true);
+    this.lobbyAnnounceTimer = setInterval(() => {
+      if (this.role === 'host' && this.phase === 'waiting_opponent' && this.roomId && !this.isPrivateRoom) {
+        void this.publishLobbyStatus(true);
+      } else {
+        void this.stopLobbyAnnounce(false);
+      }
+    }, 4000);
+  }
+
+  private async stopLobbyAnnounce(broadcastClose: boolean): Promise<void> {
+    if (this.lobbyAnnounceTimer) {
+      clearInterval(this.lobbyAnnounceTimer);
+      this.lobbyAnnounceTimer = null;
+    }
+    if (broadcastClose && this.role === 'host' && this.roomId) {
+      try {
+        await this.publishLobbyStatus(false);
+      } catch {
+        // ignore publish failure on teardown
+      }
+    }
+  }
+
+  private async publishLobbyStatus(open: boolean): Promise<void> {
+    if (this.role !== 'host' || !this.roomId) return;
+    const msg: LobbyRoomStatusMessage = {
+      type: 'ROOM_STATUS',
+      roomId: this.roomId,
+      hostId: this.clientId,
+      hostName: this.nickname,
+      brokerId: this.activeBroker?.id ?? 'line1',
+      open,
+    };
+    await this.bus.publish(LOBBY_TOPICS.events, JSON.stringify(msg), { qos: 0 });
+  }
+
   private async startHostCommit(): Promise<void> {
+    await this.stopLobbyAnnounce(true);
     this.matchId = `m_${generateRandomHex(6)}`;
     this.nonceA = generateRandomHex(16);
     const hashA = await sha256Hex(this.nonceA);
     this.nonceB = '';
     this.gameSeed = '';
-    this.setPhase('handshaking', '正在交換公平發牌種子 (Commit-Reveal)...');
+    this.setPhase('handshaking', '對手已進入，正在洗牌開局...');
 
     await this.publishControl({
       type: 'COMMIT',
@@ -376,6 +550,21 @@ export class MqttSession {
 
   private async handleIncoming(topic: string, rawPayload: string): Promise<void> {
     if (!this.roomId) return;
+
+    if (topic === LOBBY_TOPICS.discover) {
+      if (this.role === 'host' && this.phase === 'waiting_opponent') {
+        try {
+          const req = JSON.parse(rawPayload) as LobbyDiscoverMessage;
+          if (req && req.type === 'DISCOVER' && req.senderId !== this.clientId) {
+            await this.publishLobbyStatus(true);
+          }
+        } catch {
+          // ignore malformed discovery ping
+        }
+      }
+      return;
+    }
+
     const topics = roomTopics(this.roomId, this.clientId);
 
     let data: unknown;
@@ -389,10 +578,16 @@ export class MqttSession {
       const p = data as PresenceMessage;
       if (!p || p.clientId === this.clientId) return;
       if (this.opponentId && p.clientId !== this.opponentId) return;
-      if (!this.opponentId && !p.online) return; // ignore stale offline wills from previous guests
+      if (!this.opponentId && !p.online && p.state !== 'away') return;
+      if (this.matchId && p.matchId && p.matchId !== this.matchId) return;
       if (p.nickname) this.opponentName = p.nickname;
-      this.opponentOnline = Boolean(p.online);
-      this.callbacks.onOpponentPresence?.(this.opponentOnline, this.opponentName);
+      const effectiveState: 'online' | 'away' | 'offline' =
+        p.state ?? (p.online ? 'online' : 'offline');
+      this.opponentOnline = effectiveState === 'online';
+      this.callbacks.onOpponentPresence?.(this.opponentOnline, this.opponentName, effectiveState);
+      if (effectiveState === 'online') {
+        this.callbacks.onOpponentHeartbeat?.(p.ts || Date.now());
+      }
       return;
     }
 
@@ -446,7 +641,7 @@ export class MqttSession {
         this.expectedHashA = msg.hashA;
         this.hostSeat = msg.hostSeat;
         this.nonceB = generateRandomHex(16);
-        this.setPhase('handshaking', '已收到房主承諾雜湊，回傳己方亂數...');
+        this.setPhase('handshaking', '正在同步開局洗牌...');
 
         await this.publishControl({
           type: 'NONCE_B',
@@ -475,6 +670,7 @@ export class MqttSession {
         });
 
         this.setPhase('playing', '對局開始');
+        this.startHeartbeat();
         this.callbacks.onMatchStart?.({
           matchId: this.matchId,
           gameSeed: this.gameSeed,
@@ -491,8 +687,8 @@ export class MqttSession {
         if (msg.matchId !== this.matchId) return;
         const verifiedHash = await sha256Hex(msg.nonceA);
         if (verifiedHash !== this.expectedHashA) {
-          this.callbacks.onSecurityWarning?.('偵測到發牌承諾雜湊不一致，已拒絕本局開局！');
-          this.setPhase('error', '發牌驗證失敗（Commit-Reveal 不符）');
+          this.callbacks.onSecurityWarning?.('偵測到洗牌資料異常，已拒絕開局！');
+          this.setPhase('error', '開局洗牌驗證失敗');
           return;
         }
         this.nonceA = msg.nonceA;
@@ -507,6 +703,7 @@ export class MqttSession {
         });
 
         this.setPhase('playing', '對局開始');
+        this.startHeartbeat();
         this.callbacks.onMatchStart?.({
           matchId: this.matchId,
           gameSeed: this.gameSeed,

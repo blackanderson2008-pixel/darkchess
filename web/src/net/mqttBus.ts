@@ -19,7 +19,7 @@ export class MqttJsBus implements MessageBus {
     this.closedByUser = false;
 
     const ordered = this.orderBrokers(options.preferredBrokerId);
-    let lastError = '無法連線至任何公開 MQTT 伺服器';
+    let lastError = '無法連線至對戰伺服器，請檢查網路設定';
 
     for (const broker of ordered) {
       if (this.closedByUser) {
@@ -43,7 +43,7 @@ export class MqttJsBus implements MessageBus {
 
   async subscribe(topic: string): Promise<void> {
     const client = this.client;
-    if (!client) throw new Error('MQTT 尚未連線');
+    if (!client) throw new Error('尚未連線至對戰伺服器');
     await new Promise<void>((resolve, reject) => {
       client.subscribe(topic, { qos: 1 }, (err) => {
         if (err) reject(err);
@@ -106,12 +106,17 @@ export class MqttJsBus implements MessageBus {
         connectTimeout: 6000,
         reconnectPeriod: 3000,
         keepalive: 25,
-        will: {
-          topic: options.will.topic,
-          payload: options.will.payload as unknown as Buffer,
-          qos: options.will.qos ?? 1,
-          retain: options.will.retain ?? true,
-        },
+        timerVariant: 'native',
+        ...(options.will
+          ? {
+              will: {
+                topic: options.will.topic,
+                payload: options.will.payload as unknown as Buffer,
+                qos: options.will.qos ?? 1,
+                retain: options.will.retain ?? true,
+              },
+            }
+          : {}),
       });
 
       const timer = setTimeout(() => {
@@ -122,7 +127,7 @@ export class MqttJsBus implements MessageBus {
           } catch {
             // ignore
           }
-          reject(new Error(`連線 ${broker.name} 超時`));
+          reject(new Error(`連線${broker.name}超時`));
         }
       }, 6500);
 

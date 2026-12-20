@@ -8,23 +8,45 @@ export interface MqttBrokerConfig {
 
 export const PUBLIC_MQTT_BROKERS: readonly MqttBrokerConfig[] = [
   {
-    id: 'emqx',
-    name: 'EMQX Public (推薦)',
+    id: 'line1',
+    name: '對戰主線路',
     url: 'wss://broker.emqx.io:8084/mqtt',
   },
   {
-    id: 'mosquitto',
-    name: 'Eclipse Mosquitto',
+    id: 'line2',
+    name: '備用線路',
     url: 'wss://test.mosquitto.org:8081/mqtt',
-  },
-  {
-    id: 'hivemq',
-    name: 'HiveMQ Public',
-    url: 'wss://broker.hivemq.com:8884/mqtt',
   },
 ] as const;
 
 export const TOPIC_PREFIX = 'ag-banqi/v1/rooms';
+
+export const LOBBY_TOPICS = {
+  discover: 'ag-banqi/v1/lobby/discover',
+  events: 'ag-banqi/v1/lobby/events',
+} as const;
+
+export interface LobbyDiscoverMessage {
+  type: 'DISCOVER';
+  senderId: string;
+}
+
+export interface LobbyRoomStatusMessage {
+  type: 'ROOM_STATUS';
+  roomId: string;
+  hostId: string;
+  hostName: string;
+  brokerId: string;
+  open: boolean;
+}
+
+export interface OpenRoomInfo {
+  roomId: string;
+  hostId: string;
+  hostName: string;
+  brokerId: string;
+  lastSeenMs: number;
+}
 
 export function roomTopics(roomId: string, clientId: string) {
   const base = `${TOPIC_PREFIX}/${roomId}`;
@@ -207,6 +229,8 @@ export interface PresenceMessage {
   clientId: string;
   nickname: string;
   online: boolean;
+  state?: 'online' | 'away' | 'offline';
+  matchId?: string;
   ts: number;
 }
 
@@ -220,7 +244,7 @@ export interface BusWill {
 export interface BusConnectOptions {
   clientId: string;
   preferredBrokerId?: string;
-  will: BusWill;
+  will?: BusWill;
   onMessage: (topic: string, payload: string) => void;
   onStatusChange: (status: BusConnectionStatus, broker?: MqttBrokerConfig, error?: string) => void;
 }

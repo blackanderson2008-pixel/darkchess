@@ -1,6 +1,7 @@
 import type { BanqiEngineAdapter } from '../engine/banqiAdapter';
 import type { AiDifficulty } from '../engine/types';
 import type { AiWorkerErrorResponse, AiWorkerRequest, AiWorkerResponse } from './aiWorker';
+import AiWorkerConstructor from './aiWorker?worker';
 
 type PendingEntry = {
   resolve: (val: { action: number; score: number }) => void;
@@ -30,9 +31,7 @@ export class AiClient {
       return null;
     }
     try {
-      const worker = new Worker(new URL('./aiWorker.ts', import.meta.url), {
-        type: 'module',
-      });
+      const worker = new AiWorkerConstructor();
       worker.onmessage = (event: MessageEvent<AiWorkerResponse | AiWorkerErrorResponse>) => {
         const msg = event.data;
         const entry = this.pending.get(msg.id);

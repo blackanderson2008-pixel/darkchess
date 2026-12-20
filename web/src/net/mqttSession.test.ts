@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BanqiEngineAdapter, encodeAction } from '../engine/banqiAdapter';
 import { loadBanqiNode } from '../engine/nodeLoader';
+import { LobbyDirectory } from './lobbyDirectory';
 import { MqttJsBus } from './mqttBus';
 import { MqttSession, type MatchStartPayload } from './mqttSession';
 import {
@@ -8,6 +9,7 @@ import {
   type BusConnectOptions,
   type MessageBus,
   type MqttBrokerConfig,
+  type OpenRoomInfo,
 } from './protocol';
 
 const banqiMod = loadBanqiNode();
@@ -65,6 +67,7 @@ class MockBroker {
     if (!entry) return;
     this.clients.delete(clientId);
     const will = entry.opts.will;
+    if (!will) return;
     if (will.retain) {
       this.retained.set(will.topic, will.payload);
     }
@@ -217,6 +220,127 @@ describe('MqttSession (Commit-Reveal, Move Sync, LWT, Reconnect)', () => {
     await host.leave();
   });
 
+  it('lists open waiting rooms with host player names and removes them once joined or left', async () => {
+    const broker = new MockBroker();
+    let listedRooms: OpenRoomInfo[] = [];
+
+    const hostA = new MqttSession(broker.createBus(), {}, 'host_a');
+    const hostB = new MqttSession(broker.createBus(), {}, 'host_b');
+    const guest = new MqttSession(broker.createBus(), {}, 'guest_joiner');
+    const lobby = new LobbyDirectory(
+      broker.createBus(),
+      {
+        onUpdate: (rooms) => {
+          listedRooms = rooms;
+        },
+      },
+      'lobby_viewer'
+    );
+
+    await hostA.createRoom({ nickname: '阿明', roomId: 'ROOM01' });
+    await hostB.createRoom({ nickname: '小華', roomId: 'ROOM02' });
+
+    await lobby.start();
+    await flush();
+
+    expect(listedRooms).toHaveLength(2);
+    expect(listedRooms.map((r) => `${r.roomId}:${r.hostName}`).sort()).toEqual([
+      'ROOM01:阿明',
+      'ROOM02:小華',
+    ]);
+
+    // Challenger joins ROOM01 -> ROOM01 immediately closes and disappears from open rooms list
+    await guest.joinRoom({ roomId: 'ROOM01', nickname: '挑戰者' });
+    await flush();
+
+    expect(listedRooms).toHaveLength(1);
+    expect(listedRooms[0].roomId).toBe('ROOM02');
+    expect(listedRooms[0].hostName).toBe('小華');
+
+    // Host B leaves ROOM02 -> list becomes empty
+    await hostB.leave();
+    await flush();
+    expect(listedRooms).toHaveLength(0);
+
+    await lobby.stop();
+    await hostA.leave();
+    await guest.leave();
+  });
+
+  it('notifies opponent on away visibility and allows resuming the original room with state sync', async () => {
+    const broker = new MockBroker();
+    const hostEngine = new BanqiEngineAdapter(banqiMod);
+    const guestEngine = new BanqiEngineAdapter(banqiMod);
+    const statesSeen: string[] = [];
+    let matchInfo: MatchStartPayload | null = null;
+
+    const host = new MqttSession(
+      broker.createBus(),
+      {
+        onMatchStart: (p) => {
+          matchInfo = p;
+          hostEngine.reset(p.gameSeed);
+        },
+        onOpponentPresence: (_online, _name, st) => {
+          if (st) statesSeen.push(st);
+        },
+        onSyncRequested: () => {
+          void host.sendSyncResponse(hostEngine.getActionHistory());
+        },
+      },
+      'host_resume'
+    );
+
+    const guest = new MqttSession(
+      broker.createBus(),
+      {
+        onMatchStart: (p) => guestEngine.reset(p.gameSeed),
+        onSyncReceived: (p) => guestEngine.replayFromActions(p.gameSeed, p.actions ?? []),
+      },
+      'guest_resume'
+    );
+
+    await host.createRoom({ nickname: '房主', roomId: 'RESM01' });
+    await guest.joinRoom({ roomId: 'RESM01', nickname: '訪客' });
+    await flush();
+
+    // Guest backgrounds the app -> host sees 'away' immediately
+    guest.setAppVisibility(true);
+    await flush();
+    expect(statesSeen).toContain('away');
+
+    // Host plays 1 move while guest is away
+    hostEngine.applyAction(encodeAction(2, 2));
+
+    // Guest accidentally closed app -> creates a brand-new session and resumes original room
+    await guest.leave();
+    const guestRejoined = new MqttSession(
+      broker.createBus(),
+      {
+        onSyncReceived: (p) => guestEngine.replayFromActions(p.gameSeed, p.actions ?? []),
+      },
+      'guest_resume_new'
+    );
+    await guestRejoined.resumeRoom({
+      role: 'guest',
+      roomId: 'RESM01',
+      matchId: matchInfo!.matchId,
+      gameSeed: matchInfo!.gameSeed,
+      hostSeat: matchInfo!.hostSeat,
+      nickname: '訪客',
+      hostName: '房主',
+      guestName: '訪客',
+      lastPly: 0,
+    });
+    await flush();
+
+    expect(guestEngine.getSnapshot().stateHash).toBe(hostEngine.getSnapshot().stateHash);
+    expect(guestEngine.getSnapshot().ply).toBe(1);
+
+    await host.leave();
+    await guestRejoined.leave();
+  });
+
   it.runIf(process.env.LIVE_MQTT === '1')(
     'connects to live public EMQX WSS broker and syncs a real Commit-Reveal match',
     async () => {
@@ -250,13 +374,13 @@ describe('MqttSession (Commit-Reveal, Move Sync, LWT, Reconnect)', () => {
       try {
         const { roomId, broker } = await host.createRoom({
           nickname: 'LiveHost',
-          preferredBrokerId: 'emqx',
+          preferredBrokerId: 'line1',
         });
         expect(broker.url).toContain('wss://');
         await guest.joinRoom({
           roomId,
           nickname: 'LiveGuest',
-          preferredBrokerId: 'emqx',
+          preferredBrokerId: 'line1',
         });
 
         // Wait up to 8s for Commit-Reveal over public WSS

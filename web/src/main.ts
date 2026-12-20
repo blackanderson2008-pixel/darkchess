@@ -1,3 +1,4 @@
+import './polyfills';
 import './style.css';
 import { loadBanqiWeb } from './engine/webLoader';
 import { GameController } from './game/controller';
@@ -15,7 +16,7 @@ async function bootstrap(): Promise<void> {
     const msg = err instanceof Error ? err.message : String(err);
     root.innerHTML = `
       <div class="boot-screen">
-        <h2>載入暗棋 WASM 引擎失敗</h2>
+        <h2>載入遊戲失敗</h2>
         <p>${msg}</p>
       </div>
     `;

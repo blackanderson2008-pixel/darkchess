@@ -1,3 +1,12 @@
+if (typeof globalThis === 'undefined') {
+  (self as unknown as { globalThis: unknown }).globalThis = self;
+}
+if (typeof queueMicrotask === 'undefined') {
+  (self as unknown as { queueMicrotask: (cb: () => void) => void }).queueMicrotask = (cb) => {
+    Promise.resolve().then(cb);
+  };
+}
+
 import { BanqiEngineAdapter } from '../engine/banqiAdapter';
 import type { AiDifficulty } from '../engine/types';
 import { loadBanqiWeb } from '../engine/webLoader';
