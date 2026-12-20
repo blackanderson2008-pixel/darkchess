@@ -51,3 +51,7 @@ cd web && npm install && npm test
 cd .. && ./sync-web.sh
 ./gradlew assembleDebug
 ```
+
+## 開發與設計參考文件
+
+- [連線對戰實作與棋牌類 GUI 設計參考指南](docs/MULTIPLAYER_AND_GUI_GUIDE.md)（可直接套用至其他回合制對戰 App）
