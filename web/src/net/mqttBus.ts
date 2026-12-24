@@ -13,6 +13,8 @@ export class MqttJsBus implements MessageBus {
   private client: MqttClient | null = null;
   private activeBroker: MqttBrokerConfig | null = null;
   private closedByUser = false;
+  private pingTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private subscriptions = new Set<string>();
 
   async connect(options: BusConnectOptions): Promise<MqttBrokerConfig> {
     await this.disconnect();
@@ -44,6 +46,7 @@ export class MqttJsBus implements MessageBus {
   async subscribe(topic: string): Promise<void> {
     const client = this.client;
     if (!client) throw new Error('尚未連線至對戰伺服器');
+    this.subscriptions.add(topic);
     await new Promise<void>((resolve, reject) => {
       client.subscribe(topic, { qos: 1 }, (err) => {
         if (err) reject(err);
@@ -74,6 +77,8 @@ export class MqttJsBus implements MessageBus {
 
   async disconnect(): Promise<void> {
     this.closedByUser = true;
+    this.clearPingTimeout();
+    this.subscriptions.clear();
     const client = this.client;
     this.client = null;
     this.activeBroker = null;
@@ -85,6 +90,13 @@ export class MqttJsBus implements MessageBus {
         resolve();
       }
     });
+  }
+
+  private clearPingTimeout(): void {
+    if (this.pingTimeoutTimer) {
+      clearTimeout(this.pingTimeoutTimer);
+      this.pingTimeoutTimer = null;
+    }
   }
 
   private orderBrokers(preferredId?: string): MqttBrokerConfig[] {
@@ -132,22 +144,55 @@ export class MqttJsBus implements MessageBus {
       }, 6500);
 
       client.on('connect', () => {
+        this.clearPingTimeout();
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           resolve(client);
         } else if (!this.closedByUser) {
+          for (const topic of this.subscriptions) {
+            client.subscribe(topic, { qos: 1 });
+          }
           options.onStatusChange('connected', this.activeBroker ?? broker);
         }
       });
 
+      // Zombie TCP socket detection: if PINGRESP does not arrive within 8s after PINGREQ, force reconnect
+      client.on('packetsend', (packet) => {
+        if (packet.cmd === 'pingreq' && !this.closedByUser) {
+          this.clearPingTimeout();
+          this.pingTimeoutTimer = setTimeout(() => {
+            if (!this.closedByUser && this.client === client) {
+              try {
+                const stream = (client as unknown as { stream?: { destroy?: () => void } }).stream;
+                if (stream && typeof stream.destroy === 'function') {
+                  stream.destroy();
+                } else {
+                  client.reconnect();
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }, 8000);
+        }
+      });
+
+      client.on('packetreceive', (packet) => {
+        if (packet.cmd === 'pingresp') {
+          this.clearPingTimeout();
+        }
+      });
+
       client.on('reconnect', () => {
+        this.clearPingTimeout();
         if (settled && !this.closedByUser) {
           options.onStatusChange('reconnecting', this.activeBroker ?? broker);
         }
       });
 
       client.on('offline', () => {
+        this.clearPingTimeout();
         if (settled && !this.closedByUser) {
           options.onStatusChange('reconnecting', this.activeBroker ?? broker);
         }

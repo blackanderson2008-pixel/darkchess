@@ -341,6 +341,46 @@ describe('MqttSession (Commit-Reveal, Move Sync, LWT, Reconnect)', () => {
     await guestRejoined.leave();
   });
 
+  it('carries ply and stateHash in presence heartbeats for self-healing sync', async () => {
+    const broker = new MockBroker();
+    const seen: Array<{ ts: number; ply?: number; stateHash?: string }> = [];
+
+    const host = new MqttSession(
+      broker.createBus(),
+      {
+        getLocalProgress: () => ({ ply: 3, stateHash: 'abc123', actions: [1, 2, 3] }),
+      },
+      'host_hb'
+    );
+
+    const guest = new MqttSession(
+      broker.createBus(),
+      {
+        getLocalProgress: () => ({ ply: 2, stateHash: 'def456', actions: [1, 2] }),
+        onOpponentHeartbeat: (ts, ply, stateHash) => {
+          seen.push({ ts, ply, stateHash });
+        },
+      },
+      'guest_hb'
+    );
+
+    await host.createRoom({ nickname: '房主', roomId: 'HBSYNC' });
+    await guest.joinRoom({ roomId: 'HBSYNC', nickname: '訪客' });
+    await flush();
+
+    // Trigger host visibility back online -> publishes presence with ply & stateHash
+    host.setAppVisibility(false);
+    await flush();
+
+    const withProgress = seen.filter((s) => typeof s.ply === 'number');
+    expect(withProgress.length).toBeGreaterThanOrEqual(1);
+    expect(withProgress[withProgress.length - 1].ply).toBe(3);
+    expect(withProgress[withProgress.length - 1].stateHash).toBe('abc123');
+
+    await host.leave();
+    await guest.leave();
+  });
+
   it.runIf(process.env.LIVE_MQTT === '1')(
     'connects to live public EMQX WSS broker and syncs a real Commit-Reveal match',
     async () => {

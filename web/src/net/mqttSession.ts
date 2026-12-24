@@ -40,7 +40,8 @@ export interface MqttSessionCallbacks {
   onPhaseChange?: (phase: RoomPhase, detail?: string) => void;
   onConnectionChange?: (status: BusConnectionStatus, broker?: MqttBrokerConfig, error?: string) => void;
   onOpponentPresence?: (online: boolean, opponentName: string, state?: 'online' | 'away' | 'offline') => void;
-  onOpponentHeartbeat?: (ts: number) => void;
+  onOpponentHeartbeat?: (ts: number, ply?: number, stateHash?: string) => void;
+  getLocalProgress?: () => { ply: number; stateHash: string; actions: number[] };
   onMatchStart?: (payload: MatchStartPayload) => void;
   onRemoteMove?: (msg: MoveMessage) => void;
   onRemoteResign?: () => void;
@@ -208,7 +209,7 @@ export class MqttSession {
           if (b) this.activeBroker = b;
           this.callbacks.onConnectionChange?.(status, b, err);
           if (status === 'connected' && this.phase === 'playing' && this.matchId) {
-            void this.publishPresence(true, this.isAway ? 'away' : 'online');
+            void this.handleReconnectedInGame();
           }
         },
       });
@@ -388,8 +389,7 @@ export class MqttSession {
           if (b) this.activeBroker = b;
           this.callbacks.onConnectionChange?.(status, b, err);
           if (status === 'connected' && this.phase === 'playing' && this.matchId) {
-            // Re-announce online presence after reconnect
-            void this.publishPresence(true);
+            void this.handleReconnectedInGame();
           } else if (
             status === 'connected' &&
             this.role === 'host' &&
@@ -424,18 +424,41 @@ export class MqttSession {
     }
   }
 
+  private async handleReconnectedInGame(): Promise<void> {
+    if (!this.roomId || !this.matchId) return;
+    const topics = roomTopics(this.roomId, this.clientId);
+    try {
+      await this.bus.subscribe(topics.wildcard);
+    } catch {
+      // ignore if subscribe fails during transient reconnect
+    }
+    await this.publishPresence(!this.isAway, this.isAway ? 'away' : 'online');
+    const progress = this.callbacks.getLocalProgress?.();
+    if (progress) {
+      await this.requestSync(progress.ply);
+      if (progress.actions.length > 0 && this.gameSeed) {
+        await this.sendSyncResponse(progress.actions);
+      }
+    }
+  }
+
   private async publishPresence(
     online: boolean,
     state: 'online' | 'away' | 'offline' = online ? 'online' : 'offline'
   ): Promise<void> {
     if (!this.roomId) return;
     const topics = roomTopics(this.roomId, this.clientId);
+    const progress =
+      this.phase === 'playing' && this.callbacks.getLocalProgress
+        ? this.callbacks.getLocalProgress()
+        : undefined;
     const msg: PresenceMessage = {
       clientId: this.clientId,
       nickname: this.nickname,
       online,
       state,
       matchId: this.matchId || undefined,
+      ...(progress ? { ply: progress.ply, stateHash: progress.stateHash } : {}),
       ts: Date.now(),
     };
     await this.bus.publish(topics.presence, JSON.stringify(msg), { qos: 1, retain: true });
@@ -586,7 +609,7 @@ export class MqttSession {
       this.opponentOnline = effectiveState === 'online';
       this.callbacks.onOpponentPresence?.(this.opponentOnline, this.opponentName, effectiveState);
       if (effectiveState === 'online') {
-        this.callbacks.onOpponentHeartbeat?.(p.ts || Date.now());
+        this.callbacks.onOpponentHeartbeat?.(p.ts || Date.now(), p.ply, p.stateHash);
       }
       return;
     }

@@ -35,10 +35,10 @@ export const PUBLIC_BROKERS = [
 │   ├── discover                 # 新進入大廳的玩家廣播 DISCOVER 詢問開放中房間
 │   └── events                   # 公開房廣播 ROOM_STATUS (open: true / false)
 └── rooms/{roomId}/
-    ├── control                  # QoS 1: JOIN, COMMIT, NONCE_B, REVEAL_A, READY, RESIGN, DRAW_*, REMATCH_REQ
+    ├── control                  # QoS 1: JOIN, COMMIT, NONCE_B, REVEAL_A, READY, RESIGN, TURN_TIMEOUT, DRAW_*, REMATCH_REQ
     ├── moves                    # QoS 1: 每手動作 { matchId, ply, action, stateHash }
     ├── sync                     # QoS 1: 斷線重連補步 SYNC_REQ / SYNC_RES
-    └── presence/{clientId}      # QoS 1 + Retain + LWT: { clientId, nickname, online, state, matchId, ts }
+    └── presence/{clientId}      # QoS 1 + Retain + LWT: { clientId, nickname, online, state, matchId, ply, stateHash, ts }
 ```
 
 ---
@@ -89,6 +89,14 @@ sequenceDiagram
 - 提供純 JS **FIPS 180-4 SHA-256 fallback**，避免非 HTTPS 區網開發或舊版環境缺少 `crypto.subtle`。
 - 若同時存在 **WASM 引擎**與 **JS 備援引擎**，所有會影響亂數抽樣的步驟（如洗牌、發牌、隨機事件）必須使用**同一套確定性 JS 抽樣公式**，確保跨版本裝置連網時每一步 `stateHash` 100% 一致。
 - 每一筆收到的 `MOVE` 都必須通過本地規則引擎的 `isActionLegal()` 與 `ply` 嚴格遞增檢查；若序號不連續或 `stateHash` 不符，自動發送 `SYNC_REQ` 要求重播同步。
+- **防漏步雙邊死鎖（心跳自癒＋安全重送）**：
+  - 單一 `MOVE` 若在網路抖動中遺失，發送方會因已推進步數而鎖盤等待對方，接收方卻停在上一手同樣鎖盤，形成雙邊死鎖。
+  - **解法 1（心跳攜帶 `ply` 與 `stateHash`）**：每 4 秒的 `presence` 心跳同時攜帶己方目前 `ply` 與 `stateHash`：
+    - 收到對方 `presence.ply > localPly`（自己落後）→ 立即發送 `SYNC_REQ` 補步（節流 2 秒）。
+    - 收到對方 `presence.ply < localPly`（對方落後，例如己方最後一手遺失）→ 立即主動推送 `SYNC_RES` 完整歷史步數（節流 2 秒），無須等對方詢問即可自動解鎖。
+    - `ply` 相同但 `stateHash` 不一致 → 自動觸發 `SYNC_REQ` 對齊。
+  - **解法 2（安全重送）**：送出 `MOVE` 後若 `2~2.5 秒` 內對局步數仍停在同一手，自動補發一次同一筆 `MOVE`（接收端以 `msg.ply < localPly` 自動去重）。
+  - **解法 3（`isSyncing` 逾時保護）**：發送 `SYNC_REQ` 並鎖定棋盤輸入時，必須設定自動重試（約 `2.5 秒`）與逾時自動解除（約 `5.5 秒`），防止同步回應遺失造成棋盤永久鎖死。
 
 ---
 
@@ -98,10 +106,28 @@ sequenceDiagram
 
 | 層級 | 參數 / 做法 | 目的 |
 | :--- | :--- | :--- |
-| **應用層心跳** | 對局中每 **4 秒**發布 `presence { state: 'online', ts }` | 主動確認對方 App 真的活著 |
-| **背景暫離偵測** | 監聽 `document.visibilitychange`，切背景立即發布 `state: 'away'` | 對手 **1 秒內**即可看到黃燈「暫離」 |
+| **應用層心跳** | 對局中每 **4 秒**發布 `presence { state: 'online', ply, stateHash, ts }` | 主動確認對方 App 真的活著，同時自動偵測並修復任何漏步 |
+| **殭屍連線偵測與自動重連** | `PINGREQ` 後 **8 秒**內未收到 `PINGRESP` 立即斷開重連；對局中收到 `Disconnected` 自動指數退避重連並**重訂房間全部頻道**，連上後立即發送 `presence`、`SYNC_REQ` 與補推最新歷史 | 避免手機 Wi-Fi 瞬斷或半開 TCP Socket 造成靜默斷線卡死 |
+| **背景暫離偵測** | 監聽 `document.visibilitychange`（原生 Android 監聽 `Lifecycle.Event.ON_STOP / ON_START`），切背景立即發布 `state: 'away'` | 對手 **1 秒內**即可看到黃燈「暫離」 |
 | **兩階段 Timeout** | 收到 `away`/`offline` 或連續 **10 秒**無心跳 → 啟動 **30 秒倒數** | 給短暫切畫面／網路抖動緩衝時間；歸零自動判留線方獲勝 |
-| **自動保存 & 一鍵重返** | 每手將 `{ role, roomId, matchId, gameSeed, hostSeat, actions[], updatedAtMs }` 存入 `localStorage`（有效 **90 秒**） | 誤按返回或重開 App 後，大廳跳出「回到原房間」橫幅並自動 `SYNC_REQ` 補齊漏步 |
+| **自動保存 & 一鍵重返** | 每手將 `{ role, roomId, matchId, gameSeed, hostSeat, actions[], updatedAtMs }` 存入本地存檔（有效 **90 秒**）；**對局進行中**大廳背景計時器不可清除該存檔 | 誤按返回或重開 App 後，大廳跳出「回到原房間」橫幅並自動 `SYNC_REQ` 補齊漏步；避免單手思考超過 90 秒被背景誤清檔 |
+
+**已結束對局狀態保護：**
+- 對局已結束（例如已因 `OPPONENT_TIMEOUT` 判勝）後，收到殘留的 `SYNC_REQ / SYNC_RES` 封包時**不可**再覆寫對手在線狀態，避免出現「對手在線卻顯示逾時獲勝」的矛盾顯示。
+
+---
+
+### 1.6 每手落子倒數計時（Turn Timer，30 秒）與防誤判規則
+
+為避免對局陷入無限長考，單機與線上模式統一實作 **每手 30 秒倒數計時**：
+
+| 項目 | 規格 | 目的 |
+| :--- | :--- | :--- |
+| **單手時限** | 預設 **30 秒**，開局及每次落子（含單機悔棋／重開）後重置為 `30s` | 保持明快對戰節奏 |
+| **畫面倒數顯示** | 回合狀態列固定顯示計時膠囊（`Timer` 圖示＋等寬數字 `tnum`），三段色階：`11~30s` 一般、`6~10s` 琥珀警示、`0~5s` 紅色緊急 | 一眼掌握剩餘秒數且數字不跳動、不觸發整個棋盤重繪 |
+| **輪到己方歸零** | 立即結束對局判負，線上模式同步於 `rooms/{roomId}/control` 發送 `TURN_TIMEOUT` | 讓對手零延遲收到判勝結果 |
+| **對手逾時寬限期** | 線上模式觀察對手倒數歸零時，畫面停在 `0s` 並保留 **2 秒網路寬限期**（總計 32 秒）後才單邊判勝 | 防止對手於最後 0.5 秒合法落子，卻因 Wi-Fi 延遲或雙機時鐘誤差被誤判逾時 |
+| **斷線重返續算** | 本地線上存檔（`SavedOnlineSession`）一併紀錄 `turnStartedAtMs` | 重返原房間時接續剩餘秒數，避免藉由重進房間無限洗白 30 秒 |
 
 **「放棄」即時通知規則：**
 - 玩家在大廳點擊「放棄」未結束對局時，必須臨時連線該房間 `control` 頻道發送 `RESIGN`，再清除本地存檔。
@@ -160,7 +186,7 @@ sequenceDiagram
 
 ### 3.2 對戰畫面與全螢幕體驗
 - **大廳直向 → 開打依遊戲性質自動切換方向，並預設沉浸式全螢幕**（隱藏系統狀態列、導覽列、側欄與次要按鈕列），僅保留一條極簡浮動列（目前回合／狀態 ＋ 「🗗 退出全螢幕」）。
-- **主畫面自適應縮放公式**：橫向對戰時動態量測容器實際可用寬高，保持精確遊戲區比例（`aspectRatio`）：
+- **主畫面自適應縮放公式**：橫向對戰或直向 16:9 較短螢幕（如 `1080×1920`）時，皆須動態量測容器實際可用寬高，保持精確遊戲區比例（`aspectRatio`），避免正方形棋盤撐滿寬度後垂直擠壓裁切上下方的狀態列與記分條（原生 Compose 建議以 `Modifier.weight(1f)` 搭配 `BoxWithConstraints` 取 `minOf(maxWidth, maxHeight, maxCap)`）：
   ```ts
   const viewH = Math.min(availH, availW / aspectRatio);
   const viewW = viewH * aspectRatio;

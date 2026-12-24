@@ -30,6 +30,10 @@ const ACTIVE_MATCH_KEY = 'ag_banqi_active_match_v1';
 const HEARTBEAT_SILENCE_MS = 10_000;
 const DISCONNECT_TIMEOUT_SEC = 30;
 const RESUME_MAX_AGE_MS = 90_000;
+const MOVE_RESEND_DELAY_MS = 2_200;
+const SYNC_RETRY_DELAY_MS = 2_500;
+const SYNC_TIMEOUT_MS = 5_500;
+const SYNC_THROTTLE_MS = 2_000;
 
 export interface SavedMatchRecord {
   role: 'host' | 'guest';
@@ -110,6 +114,12 @@ export class GameController {
   private lastOpponentBeatMs = 0;
   private disconnectDeadlineMs: number | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private isSyncing = false;
+  private syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private moveResendTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSyncReqMs = 0;
+  private lastSyncPushMs = 0;
 
   private listeners = new Set<Listener>();
 
@@ -643,8 +653,52 @@ export class GameController {
 
   requestOnlineSync(): void {
     if (this.mode !== 'online' || !this.session) return;
-    void this.session.requestSync(this.engine.getSnapshot().ply);
+    this.beginSyncRequest(this.engine.getSnapshot().ply, false);
     this.showToast('已向對手請求同步最新盤面...');
+  }
+
+  private beginSyncRequest(lastPly: number, throttled = true): void {
+    if (this.mode !== 'online' || !this.session) return;
+    if (this.engine.getSnapshot().status !== 'ongoing') return;
+    const now = Date.now();
+    if (throttled && now - this.lastSyncReqMs < SYNC_THROTTLE_MS) return;
+    this.lastSyncReqMs = now;
+
+    this.isSyncing = true;
+    this.clearSyncTimers();
+    void this.session.requestSync(lastPly);
+
+    this.syncRetryTimer = setTimeout(() => {
+      if (this.isSyncing && this.mode === 'online' && this.session && this.engine.getSnapshot().status === 'ongoing') {
+        void this.session.requestSync(this.engine.getSnapshot().ply);
+      }
+    }, SYNC_RETRY_DELAY_MS);
+
+    this.syncTimeoutTimer = setTimeout(() => {
+      if (this.isSyncing) {
+        this.isSyncing = false;
+        this.clearSyncTimers();
+        this.emit();
+      }
+    }, SYNC_TIMEOUT_MS);
+  }
+
+  private clearSyncTimers(): void {
+    if (this.syncRetryTimer) {
+      clearTimeout(this.syncRetryTimer);
+      this.syncRetryTimer = null;
+    }
+    if (this.syncTimeoutTimer) {
+      clearTimeout(this.syncTimeoutTimer);
+      this.syncTimeoutTimer = null;
+    }
+  }
+
+  private clearMoveResendTimer(): void {
+    if (this.moveResendTimer) {
+      clearTimeout(this.moveResendTimer);
+      this.moveResendTimer = null;
+    }
   }
 
   private executeLocalAction(action: number): void {
@@ -662,7 +716,27 @@ export class GameController {
         this.clearSavedMatch();
         this.stopWatchdog();
       }
-      void this.session.sendMove(record.ply, action, snapshot.stateHash);
+      this.clearMoveResendTimer();
+      const sentPly = record.ply;
+      const sentHash = snapshot.stateHash;
+      const expectedNextPly = snapshot.ply;
+      void this.session.sendMove(sentPly, action, sentHash);
+
+      // Safe single resend in case this move packet was dropped in transit
+      if (snapshot.status === 'ongoing') {
+        this.moveResendTimer = setTimeout(() => {
+          this.moveResendTimer = null;
+          if (
+            this.mode === 'online' &&
+            this.session &&
+            this.onlineState?.phase === 'playing' &&
+            this.engine.getSnapshot().status === 'ongoing' &&
+            this.engine.getSnapshot().ply === expectedNextPly
+          ) {
+            void this.session.sendMove(sentPly, action, sentHash);
+          }
+        }, MOVE_RESEND_DELAY_MS);
+      }
     }
 
     this.emit();
@@ -677,7 +751,9 @@ export class GameController {
     if (this.mode === 'ai') return snap.turnSeat === this.humanSeatInAi && !this.aiThinking;
     if (this.mode === 'online') {
       return (
-        this.onlineState?.phase === 'playing' && snap.turnSeat === this.onlineState.mySeat
+        this.onlineState?.phase === 'playing' &&
+        !this.isSyncing &&
+        snap.turnSeat === this.onlineState.mySeat
       );
     }
     return false;
@@ -739,8 +815,20 @@ export class GameController {
         if (error) this.onlineState.phaseDetail = error;
         this.emit();
       },
+      getLocalProgress: () => {
+        const snap = this.engine.getSnapshot();
+        return {
+          ply: snap.ply,
+          stateHash: snap.stateHash,
+          actions: this.engine.getActionHistory(),
+        };
+      },
       onOpponentPresence: (online, opponentName, presenceState) => {
         if (!this.onlineState) return;
+        // Once the match has already ended (e.g. OPPONENT_TIMEOUT), do not overwrite opponent status
+        if (this.onlineState.phase === 'playing' && this.engine.getSnapshot().status !== 'ongoing') {
+          return;
+        }
         const effective = presenceState ?? (online ? 'online' : 'offline');
         const prev = this.onlineState.opponentState;
         const nameChanged = this.onlineState.opponentName !== opponentName;
@@ -773,15 +861,32 @@ export class GameController {
           this.emit();
         }
       },
-      onOpponentHeartbeat: (ts) => {
+      onOpponentHeartbeat: (ts, oppPly, oppHash) => {
+        if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
         this.lastOpponentBeatMs = Math.max(this.lastOpponentBeatMs, ts, Date.now());
-        if (this.onlineState && this.disconnectDeadlineMs !== null) {
+        if (this.disconnectDeadlineMs !== null) {
           this.disconnectDeadlineMs = null;
           this.onlineState.opponentOnline = true;
           this.onlineState.opponentState = 'online';
           this.onlineState.disconnectRemainingSec = null;
           this.showToast(`${this.onlineState.opponentName} 已重新連線！`);
           this.emit();
+        }
+
+        // Heartbeat self-healing: detect and repair any dropped moves or state divergence
+        if (this.onlineState.phase === 'playing' && typeof oppPly === 'number') {
+          const snap = this.engine.getSnapshot();
+          const now = Date.now();
+          if (oppPly > snap.ply) {
+            this.beginSyncRequest(snap.ply, true);
+          } else if (oppPly < snap.ply) {
+            if (now - this.lastSyncPushMs >= SYNC_THROTTLE_MS) {
+              this.lastSyncPushMs = now;
+              void this.session?.sendSyncResponse(this.engine.getActionHistory());
+            }
+          } else if (oppHash && oppHash !== snap.stateHash) {
+            this.beginSyncRequest(snap.ply, true);
+          }
         }
       },
       onMatchStart: (payload) => {
@@ -819,6 +924,8 @@ export class GameController {
         this.emit();
       },
       onRemoteMove: (msg) => {
+        const snap = this.engine.getSnapshot();
+        if (snap.status !== 'ongoing') return;
         this.lastOpponentBeatMs = Date.now();
         if (this.disconnectDeadlineMs !== null && this.onlineState) {
           this.disconnectDeadlineMs = null;
@@ -826,17 +933,18 @@ export class GameController {
           this.onlineState.opponentOnline = true;
           this.onlineState.opponentState = 'online';
         }
-        const snap = this.engine.getSnapshot();
-        if (snap.status !== 'ongoing') return;
-        if (msg.ply !== snap.ply) {
-          void this.session?.requestSync(snap.ply);
+        // Silently deduplicate resent older moves
+        if (msg.ply < snap.ply) return;
+        if (msg.ply > snap.ply) {
+          this.beginSyncRequest(snap.ply, true);
           return;
         }
         if (!this.engine.isActionLegal(msg.action)) {
           this.showToast('收到對手非法著法，正在重新同步盤面...');
-          void this.session?.requestSync(snap.ply);
+          this.beginSyncRequest(snap.ply, false);
           return;
         }
+        this.clearMoveResendTimer();
         const { snapshot, record } = this.engine.applyAction(msg.action);
         this.playSoundForRecord(record, snapshot);
         this.persistSavedMatch();
@@ -846,7 +954,7 @@ export class GameController {
         }
         if (snapshot.stateHash !== msg.stateHash) {
           this.showToast('盤面校驗碼不一致，自動同步中...');
-          void this.session?.requestSync(snapshot.ply);
+          this.beginSyncRequest(snapshot.ply, false);
         }
         this.emit();
       },
@@ -881,9 +989,15 @@ export class GameController {
         this.emit();
       },
       onSyncRequested: () => {
+        // Do not answer sync requests or mutate state once match has already ended
+        if (this.engine.getSnapshot().status !== 'ongoing') return;
         void this.session?.sendSyncResponse(this.engine.getActionHistory());
       },
       onSyncReceived: (payload) => {
+        // Do not overwrite ended match or opponent presence status with stale sync packets
+        if (this.engine.getSnapshot().status !== 'ongoing') return;
+        this.isSyncing = false;
+        this.clearSyncTimers();
         this.engine.replayFromActions(payload.gameSeed, payload.actions ?? []);
         this.selectedSquare = null;
         this.lastOpponentBeatMs = Date.now();
@@ -956,6 +1070,9 @@ export class GameController {
       this.watchdogTimer = null;
     }
     this.disconnectDeadlineMs = null;
+    this.isSyncing = false;
+    this.clearSyncTimers();
+    this.clearMoveResendTimer();
   }
 
   private persistSavedMatch(): void {

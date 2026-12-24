@@ -231,6 +231,8 @@ export interface PresenceMessage {
   online: boolean;
   state?: 'online' | 'away' | 'offline';
   matchId?: string;
+  ply?: number;
+  stateHash?: string;
   ts: number;
 }
 
