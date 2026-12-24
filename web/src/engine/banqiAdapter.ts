@@ -364,7 +364,7 @@ export class BanqiEngineAdapter {
   forceEnd(
     status: 'win' | 'draw',
     winnerSeat: Seat | null,
-    reason: 'resign' | 'agreement' | 'disconnect'
+    reason: 'resign' | 'agreement' | 'disconnect' | 'turn_timeout'
   ): GameSnapshot {
     this.status = status;
     this.winnerSeat = winnerSeat;

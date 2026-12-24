@@ -198,6 +198,7 @@ export type ControlMessage =
       gameSeedHash: string;
     }
   | { type: 'RESIGN'; senderId: string; matchId: string }
+  | { type: 'TURN_TIMEOUT'; senderId: string; matchId: string }
   | { type: 'DRAW_OFFER'; senderId: string; matchId: string }
   | { type: 'DRAW_ACCEPT'; senderId: string; matchId: string }
   | { type: 'DRAW_DECLINE'; senderId: string; matchId: string }

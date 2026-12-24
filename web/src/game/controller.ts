@@ -30,6 +30,8 @@ const ACTIVE_MATCH_KEY = 'ag_banqi_active_match_v1';
 const HEARTBEAT_SILENCE_MS = 10_000;
 const DISCONNECT_TIMEOUT_SEC = 30;
 const RESUME_MAX_AGE_MS = 90_000;
+const TURN_TIME_LIMIT_SEC = 30;
+const OPPONENT_TURN_GRACE_MS = 2_000;
 const MOVE_RESEND_DELAY_MS = 2_200;
 const SYNC_RETRY_DELAY_MS = 2_500;
 const SYNC_TIMEOUT_MS = 5_500;
@@ -47,6 +49,7 @@ export interface SavedMatchRecord {
   guestName: string;
   brokerId: string;
   actions: number[];
+  turnStartedAtMs?: number;
   updatedAtMs: number;
 }
 
@@ -85,6 +88,7 @@ export interface ControllerViewState {
   openRooms: OpenRoomInfo[];
   lobbyStatus: BusConnectionStatus;
   resumableMatch: SavedMatchRecord | null;
+  turnRemainingSec: number | null;
 }
 
 type Listener = (state: ControllerViewState) => void;
@@ -120,6 +124,9 @@ export class GameController {
   private moveResendTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSyncReqMs = 0;
   private lastSyncPushMs = 0;
+  private turnStartedAtMs: number | null = null;
+  private turnRemainingSec: number | null = null;
+  private turnTimer: ReturnType<typeof setInterval> | null = null;
 
   private listeners = new Set<Listener>();
 
@@ -170,6 +177,7 @@ export class GameController {
       openRooms: [...this.openRooms],
       lobbyStatus: this.lobbyStatus,
       resumableMatch: this.mode === 'lobby' ? this.loadSavedMatch() : null,
+      turnRemainingSec: this.turnRemainingSec,
     };
   }
 
@@ -281,6 +289,7 @@ export class GameController {
         this.onlineState.brokerName = broker.name;
       }
       this.startWatchdog();
+      this.startTurnTimer(saved.turnStartedAtMs ?? Date.now());
       this.showToast(`已回到房號 ${saved.roomId}，正在同步最新盤面...`);
       this.emit();
     } catch (err) {
@@ -336,6 +345,7 @@ export class GameController {
   async returnToLobby(preserveForResume = false): Promise<void> {
     this.cancelAi();
     this.stopWatchdog();
+    this.stopTurnTimer();
     if (!preserveForResume) {
       this.clearSavedMatch();
     }
@@ -358,6 +368,7 @@ export class GameController {
     this.selectedSquare = null;
     this.hintAction = null;
     this.engine.reset(generateRandomHex(12));
+    this.startTurnTimer(Date.now());
     this.showToast('本機雙人對戰開始，先手請翻開第一顆棋！');
     this.emit();
   }
@@ -371,6 +382,7 @@ export class GameController {
     this.selectedSquare = null;
     this.hintAction = null;
     this.engine.reset(generateRandomHex(12));
+    this.startTurnTimer(Date.now());
     this.showToast(
       humanSeat === 0 ? '人機對戰開始，您執先手請翻棋！' : '人機對戰開始，電腦執先手思考中...'
     );
@@ -555,6 +567,7 @@ export class GameController {
     } else {
       this.engine.undo(1);
     }
+    this.startTurnTimer(Date.now());
     this.emit();
   }
 
@@ -593,6 +606,7 @@ export class GameController {
 
     if (this.mode === 'online' && this.onlineState && this.session) {
       const winner = (1 - this.onlineState.mySeat) as Seat;
+      this.stopTurnTimer();
       this.engine.forceEnd('win', winner, 'resign');
       void this.session.sendResign();
       this.showToast('您已認輸');
@@ -602,6 +616,7 @@ export class GameController {
 
     if (this.mode === 'ai') {
       this.cancelAi();
+      this.stopTurnTimer();
       const winner = (1 - this.humanSeatInAi) as Seat;
       this.engine.forceEnd('win', winner, 'resign');
       this.showToast('您已認輸');
@@ -610,6 +625,7 @@ export class GameController {
     }
 
     if (this.mode === 'local') {
+      this.stopTurnTimer();
       const winner = (1 - snap.turnSeat) as Seat;
       this.engine.forceEnd('win', winner, 'resign');
       this.showToast('本回合方已認輸');
@@ -631,6 +647,7 @@ export class GameController {
     this.onlineState.incomingDrawOffer = false;
     void this.session.sendDrawResponse(accept);
     if (accept) {
+      this.stopTurnTimer();
       this.engine.forceEnd('draw', null, 'agreement');
       this.showToast('雙方協議和局');
     } else {
@@ -711,10 +728,13 @@ export class GameController {
       if (this.onlineState) {
         this.onlineState.incomingDrawOffer = false;
       }
-      this.persistSavedMatch();
       if (snapshot.status !== 'ongoing') {
         this.clearSavedMatch();
         this.stopWatchdog();
+        this.stopTurnTimer();
+      } else {
+        this.startTurnTimer(Date.now());
+        this.persistSavedMatch();
       }
       this.clearMoveResendTimer();
       const sentPly = record.ply;
@@ -737,6 +757,10 @@ export class GameController {
           }
         }, MOVE_RESEND_DELAY_MS);
       }
+    } else if (snapshot.status !== 'ongoing') {
+      this.stopTurnTimer();
+    } else {
+      this.startTurnTimer(Date.now());
     }
 
     this.emit();
@@ -781,6 +805,11 @@ export class GameController {
 
         const { snapshot, record } = this.engine.applyAction(choice.action);
         this.playSoundForRecord(record, snapshot);
+        if (snapshot.status !== 'ongoing') {
+          this.stopTurnTimer();
+        } else {
+          this.startTurnTimer(Date.now());
+        }
       } catch (err) {
         if (err instanceof Error && err.message !== 'CANCELLED') {
           this.showToast('AI 思考發生錯誤');
@@ -917,6 +946,7 @@ export class GameController {
           };
           this.persistSavedMatch();
           this.startWatchdog();
+          this.startTurnTimer(Date.now());
         }
         this.showToast(
           payload.mySeat === 0 ? '對局開始！您執先手，請翻第一顆棋' : '對局開始！對手執先手，請稍候'
@@ -947,10 +977,13 @@ export class GameController {
         this.clearMoveResendTimer();
         const { snapshot, record } = this.engine.applyAction(msg.action);
         this.playSoundForRecord(record, snapshot);
-        this.persistSavedMatch();
         if (snapshot.status !== 'ongoing') {
           this.clearSavedMatch();
           this.stopWatchdog();
+          this.stopTurnTimer();
+        } else {
+          this.startTurnTimer(Date.now());
+          this.persistSavedMatch();
         }
         if (snapshot.stateHash !== msg.stateHash) {
           this.showToast('盤面校驗碼不一致，自動同步中...');
@@ -960,12 +993,23 @@ export class GameController {
       },
       onRemoteResign: () => {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
+        this.stopTurnTimer();
         this.sound.playWin();
         const oppName = this.onlineState.opponentName;
         void this.returnToLobby(false).then(() => {
           this.showToast(`對手「${oppName}」已放棄對局，您獲勝！`);
           this.emit();
         });
+      },
+      onRemoteTurnTimeout: () => {
+        if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
+        this.stopWatchdog();
+        this.stopTurnTimer();
+        this.clearSavedMatch();
+        this.engine.forceEnd('win', this.onlineState.mySeat, 'turn_timeout');
+        this.sound.playWin();
+        this.showToast(`對手「${this.onlineState.opponentName}」落子逾時，恭喜您獲勝！`);
+        this.emit();
       },
       onRemoteDrawOffer: () => {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
@@ -977,6 +1021,7 @@ export class GameController {
         if (!this.onlineState || this.engine.getSnapshot().status !== 'ongoing') return;
         this.clearSavedMatch();
         this.stopWatchdog();
+        this.stopTurnTimer();
         this.onlineState.outgoingDrawOffer = false;
         this.engine.forceEnd('draw', null, 'agreement');
         this.showToast('對手同意和局！');
@@ -1046,6 +1091,7 @@ export class GameController {
         if (remaining <= 0) {
           const winner = this.onlineState.mySeat;
           this.stopWatchdog();
+          this.stopTurnTimer();
           this.clearSavedMatch();
           this.engine.forceEnd('win', winner, 'disconnect');
           this.sound.playWin();
@@ -1075,11 +1121,84 @@ export class GameController {
     this.clearMoveResendTimer();
   }
 
+  private startTurnTimer(startedAtMs: number): void {
+    this.stopTurnTimer();
+    this.turnStartedAtMs = startedAtMs;
+    const elapsedInit = Math.max(0, Date.now() - startedAtMs);
+    this.turnRemainingSec = Math.max(0, Math.ceil((TURN_TIME_LIMIT_SEC * 1000 - elapsedInit) / 1000));
+
+    this.turnTimer = setInterval(() => {
+      if (this.mode === 'lobby') {
+        this.stopTurnTimer();
+        return;
+      }
+      const snap = this.engine.getSnapshot();
+      if (snap.status !== 'ongoing') {
+        this.stopTurnTimer();
+        return;
+      }
+      if (this.mode === 'online' && this.onlineState?.phase !== 'playing') {
+        return;
+      }
+      // Do not penalize the human if AI is actively thinking
+      if (this.mode === 'ai' && snap.turnSeat !== this.humanSeatInAi) {
+        return;
+      }
+
+      const elapsedMs = Math.max(0, Date.now() - (this.turnStartedAtMs ?? Date.now()));
+      const nextRemaining = Math.max(0, Math.ceil((TURN_TIME_LIMIT_SEC * 1000 - elapsedMs) / 1000));
+      const changed = nextRemaining !== this.turnRemainingSec;
+      this.turnRemainingSec = nextRemaining;
+
+      const isMyTurn = this.mode === 'online' ? snap.turnSeat === this.onlineState?.mySeat : true;
+      const limitMs =
+        this.mode === 'online' && !isMyTurn
+          ? TURN_TIME_LIMIT_SEC * 1000 + OPPONENT_TURN_GRACE_MS
+          : TURN_TIME_LIMIT_SEC * 1000;
+
+      if (elapsedMs >= limitMs) {
+        this.stopTurnTimer();
+        this.stopWatchdog();
+        this.clearSavedMatch();
+        const winner = (1 - snap.turnSeat) as Seat;
+        this.engine.forceEnd('win', winner, 'turn_timeout');
+        if (this.mode === 'online') {
+          if (isMyTurn) {
+            void this.session?.sendTurnTimeout();
+            this.showToast('落子逾時，本局判負');
+          } else {
+            this.sound.playWin();
+            this.showToast(`對手「${this.onlineState?.opponentName ?? '對手'}」落子逾時，恭喜您獲勝！`);
+          }
+        } else {
+          this.sound.playWin();
+          this.showToast('落子逾時，回合結束');
+        }
+        this.emit();
+        return;
+      }
+
+      if (changed) {
+        this.emit();
+      }
+    }, 250);
+  }
+
+  private stopTurnTimer(): void {
+    if (this.turnTimer) {
+      clearInterval(this.turnTimer);
+      this.turnTimer = null;
+    }
+    this.turnStartedAtMs = null;
+    this.turnRemainingSec = null;
+  }
+
   private persistSavedMatch(): void {
     if (!this.activeMatchMeta || typeof localStorage === 'undefined') return;
     const record: SavedMatchRecord = {
       ...this.activeMatchMeta,
       actions: this.engine.getActionHistory(),
+      turnStartedAtMs: this.turnStartedAtMs ?? Date.now(),
       updatedAtMs: Date.now(),
     };
     try {
@@ -1117,6 +1236,7 @@ export class GameController {
 
   private async cleanupOnline(clearSaved = true): Promise<void> {
     this.stopWatchdog();
+    this.stopTurnTimer();
     if (clearSaved) {
       this.clearSavedMatch();
     }

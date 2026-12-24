@@ -45,6 +45,7 @@ export interface MqttSessionCallbacks {
   onMatchStart?: (payload: MatchStartPayload) => void;
   onRemoteMove?: (msg: MoveMessage) => void;
   onRemoteResign?: () => void;
+  onRemoteTurnTimeout?: () => void;
   onRemoteDrawOffer?: () => void;
   onRemoteDrawAccept?: () => void;
   onRemoteDrawDecline?: () => void;
@@ -250,6 +251,15 @@ export class MqttSession {
     if (!this.matchId) return;
     await this.publishControl({
       type: 'RESIGN',
+      senderId: this.clientId,
+      matchId: this.matchId,
+    });
+  }
+
+  async sendTurnTimeout(): Promise<void> {
+    if (!this.matchId) return;
+    await this.publishControl({
+      type: 'TURN_TIMEOUT',
       senderId: this.clientId,
       matchId: this.matchId,
     });
@@ -746,6 +756,13 @@ export class MqttSession {
       case 'RESIGN': {
         if (msg.matchId === this.matchId) {
           this.callbacks.onRemoteResign?.();
+        }
+        break;
+      }
+
+      case 'TURN_TIMEOUT': {
+        if (msg.matchId === this.matchId) {
+          this.callbacks.onRemoteTurnTimeout?.();
         }
         break;
       }

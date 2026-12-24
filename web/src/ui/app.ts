@@ -246,6 +246,7 @@ export class BanqiAppView {
       if (discSecEl && state.online?.disconnectRemainingSec !== null && state.online?.disconnectRemainingSec !== undefined) {
         discSecEl.textContent = `剩餘 ${state.online.disconnectRemainingSec} 秒`;
       }
+      this.updateTurnTimerNodes(state.turnRemainingSec);
       return;
     }
     this.lastGameRenderKey = gameKey;
@@ -639,6 +640,39 @@ export class BanqiAppView {
       .join('');
   }
 
+  private renderTurnTimerPill(sec: number | null): string {
+    if (sec === null) return '';
+    const tier = sec <= 5 ? 'timer-urgent' : sec <= 10 ? 'timer-warn' : 'timer-normal';
+    return `
+      <span class="turn-timer-pill ${tier}" data-turn-timer="1" aria-label="剩餘思考時間 ${sec} 秒">
+        <svg class="turn-timer-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="13" r="8" fill="none" stroke="currentColor" stroke-width="2" />
+          <path d="M12 9v4l2.8 1.8M9 2h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span class="turn-timer-val">${sec}s</span>
+      </span>
+    `;
+  }
+
+  private updateTurnTimerNodes(sec: number | null): void {
+    const nodes = this.root.querySelectorAll<HTMLElement>('[data-turn-timer]');
+    if (nodes.length === 0) return;
+    if (sec === null) {
+      nodes.forEach((n) => {
+        n.style.display = 'none';
+      });
+      return;
+    }
+    const tier = sec <= 5 ? 'timer-urgent' : sec <= 10 ? 'timer-warn' : 'timer-normal';
+    nodes.forEach((n) => {
+      n.style.display = '';
+      n.classList.remove('timer-normal', 'timer-warn', 'timer-urgent');
+      n.classList.add(tier);
+      const val = n.querySelector<HTMLElement>('.turn-timer-val');
+      if (val) val.textContent = `${sec}s`;
+    });
+  }
+
   private renderGame(state: ControllerViewState): string {
     const snap = state.snapshot;
     const seat0Name = this.getSeatLabel(state, 0);
@@ -679,7 +713,10 @@ export class BanqiAppView {
           this.boardFullscreen
             ? `
               <div class="fs-floating-bar">
-                <span class="fs-turn">${escapeHtml(turnText)}</span>
+                <div class="fs-turn-wrap">
+                  <span class="fs-turn">${escapeHtml(turnText)}</span>
+                  ${snap.status === 'ongoing' ? this.renderTurnTimerPill(state.turnRemainingSec) : ''}
+                </div>
                 <button type="button" class="btn btn-sm fs-exit-btn" data-action="toggle-fullscreen">🗗 退出全螢幕</button>
               </div>
             `
@@ -697,7 +734,10 @@ export class BanqiAppView {
                 <span><strong>${escapeHtml(seat1Name)}</strong>（${colorLabel(snap.playerColors[1])}）</span>
               </div>
             </div>
-            <div class="turn-indicator">${escapeHtml(turnText)}</div>
+            <div class="turn-status-group">
+              <div class="turn-indicator">${escapeHtml(turnText)}</div>
+              ${snap.status === 'ongoing' ? this.renderTurnTimerPill(state.turnRemainingSec) : ''}
+            </div>
           </div>
 
           <div class="board-frame">
@@ -934,7 +974,9 @@ export class BanqiAppView {
             ? '對手認輸'
             : snap.endReason === 'disconnect'
               ? '對手離線逾時判負'
-              : '對方已無任何合法棋步（全滅或困斃）';
+              : snap.endReason === 'turn_timeout'
+                ? '落子逾時判負'
+                : '對方已無任何合法棋步（全滅或困斃）';
       } else {
         title = '🤝 本局和棋';
         reasonText =

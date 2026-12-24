@@ -381,6 +381,33 @@ describe('MqttSession (Commit-Reveal, Move Sync, LWT, Reconnect)', () => {
     await guest.leave();
   });
 
+  it('forwards TURN_TIMEOUT control message to opponent immediately', async () => {
+    const broker = new MockBroker();
+    let guestNotified = false;
+
+    const host = new MqttSession(broker.createBus(), {}, 'host_to');
+    const guest = new MqttSession(
+      broker.createBus(),
+      {
+        onRemoteTurnTimeout: () => {
+          guestNotified = true;
+        },
+      },
+      'guest_to'
+    );
+
+    await host.createRoom({ nickname: '房主', roomId: 'TOTEST' });
+    await guest.joinRoom({ roomId: 'TOTEST', nickname: '訪客' });
+    await flush();
+
+    await host.sendTurnTimeout();
+    await flush();
+    expect(guestNotified).toBe(true);
+
+    await host.leave();
+    await guest.leave();
+  });
+
   it.runIf(process.env.LIVE_MQTT === '1')(
     'connects to live public EMQX WSS broker and syncs a real Commit-Reveal match',
     async () => {

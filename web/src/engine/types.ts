@@ -93,7 +93,7 @@ export interface GameSnapshot {
   legalActions: number[];
   status: GameStatus;
   winnerSeat: Seat | null;
-  endReason: '' | 'no_moves' | 'no_progress' | 'resign' | 'agreement' | 'disconnect';
+  endReason: '' | 'no_moves' | 'no_progress' | 'resign' | 'agreement' | 'disconnect' | 'turn_timeout';
   stateHash: string;
   lastMove: MoveRecord | null;
 }
