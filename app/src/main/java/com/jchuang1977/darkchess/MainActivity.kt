@@ -1,4 +1,4 @@
-package com.andy.darkchess
+package com.jchuang1977.darkchess
 
 import android.annotation.SuppressLint
 import android.content.ClipData

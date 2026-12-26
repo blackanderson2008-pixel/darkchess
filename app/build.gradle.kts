@@ -12,11 +12,11 @@ val keystoreProperties = Properties().apply {
 }
 
 android {
-    namespace = "com.andy.darkchess"
+    namespace = "com.jchuang1977.darkchess"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.andy.darkchess"
+        applicationId = "com.jchuang1977.darkchess"
         minSdk = 26
         targetSdk = 36
         versionCode = 1

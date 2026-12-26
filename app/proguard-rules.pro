@@ -1,4 +1,4 @@
 # Keep JavaScript interface methods callable from WebView
--keepclassmembers class com.andy.darkchess.MainActivity$AndroidBridge {
+-keepclassmembers class com.jchuang1977.darkchess.MainActivity$AndroidBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
